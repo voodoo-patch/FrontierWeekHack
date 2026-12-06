@@ -52,7 +52,7 @@ class HostedWorkflowTests(unittest.TestCase):
         result.output, result.status, result.output_text = [], "completed", "{}"
         agents = FoundryAgents(project, None, "gpt-5-mini", invoke_only=True)
         self.assertEqual(agents._invoke("risk-reviewer", {"test": True}), {})
-        project.get_openai_client.assert_called_once_with(agent_name="pr-auto-merge-risk-reviewer", max_retries=0)
+        project.get_openai_client.assert_called_once_with(agent_name="pr-auto-merge-v2-risk-reviewer", max_retries=0)
         self.assertIs(client.responses.create.call_args.kwargs["store"], False)
         project.agents.create_version.assert_not_called()
         client.conversations.create.assert_not_called()
@@ -62,5 +62,6 @@ class HostedWorkflowTests(unittest.TestCase):
             self.assertEqual(set(bundle.namelist()), {
                 "main.py", "requirements.txt", "challenge-1-build/pr_cases.json",
                 "prototype/__init__.py", "prototype/agents.py", "prototype/fixtures.py",
-                "prototype/hosting.py", "prototype/policy.py", "prototype/telemetry.py", "prototype/workflow.py",
+                "prototype/hosting.py", "prototype/policy.py", "prototype/snapshot.py", "prototype/telemetry.py",
+                "prototype/workflow.py",
             })

@@ -12,11 +12,12 @@ from .agents import ROLES, foundry_agents
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "pr-auto-merge-workflow"
+NAME = "pr-auto-merge-workflow-v2"
 SOURCE_FILES = (
     "main.py", "requirements.txt", "challenge-1-build/pr_cases.json",
     "prototype/__init__.py", "prototype/agents.py", "prototype/fixtures.py",
-    "prototype/hosting.py", "prototype/policy.py", "prototype/telemetry.py", "prototype/workflow.py",
+    "prototype/hosting.py", "prototype/policy.py", "prototype/snapshot.py", "prototype/telemetry.py",
+    "prototype/workflow.py",
 )
 
 
@@ -67,7 +68,7 @@ def deploy(endpoint: str, model: str) -> None:
             ),
             code=(f"{NAME}.zip", package, "application/zip"),
             code_zip_sha256=hashlib.sha256(package).hexdigest(),
-            description="Agent Framework workflow for synthetic, in-memory PR merge simulations.",
+            description="Two-agent PR recommendation demo with opt-in, fixture-only simulation.",
         )
         print(f"Created {NAME} version {version.version}.", flush=True)
         deadline = time.monotonic() + 900
@@ -119,7 +120,7 @@ def smoke(endpoint: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Package or deploy only the synthetic Foundry hosted workflow.")
+    parser = argparse.ArgumentParser(description="Package or deploy the dedicated PR demo hosted workflow.")
     actions = parser.add_mutually_exclusive_group(required=True)
     actions.add_argument("--package", type=Path, help="Write an allowlisted source ZIP without contacting Azure.")
     actions.add_argument("--deploy", action="store_true", help=f"Deploy {NAME} to the configured existing project.")

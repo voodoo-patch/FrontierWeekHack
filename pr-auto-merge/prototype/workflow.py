@@ -10,13 +10,14 @@ from typing import TypedDict
 
 from agent_framework import WorkflowBuilder, WorkflowContext, executor
 
-from .agents import Agents, AgentUnavailable, LocalAgents, Recommendation, foundry_agents
+from .agents import ROLES, Agents, AgentUnavailable, LocalAgents, foundry_agents, reviewer_input
 from .fixtures import load_cases
 from .policy import (
     MAX_RISK, MIN_CONFIDENCE, POLICY_VERSION, Assessment, Decision, PullRequest,
     check_policy, evidence_items, evidence_statuses,
 )
 from .telemetry import Trace, azure_trace
+from .snapshot import DEMO_PATHS, Classification, PrSnapshot
 
 
 @dataclass(frozen=True)
@@ -71,20 +72,22 @@ class WorkflowResult(TypedDict):
     contract_check: str
     recommendation: str | None
     agent_error: str | None
+    policy_outcome: str
+    policy_reason: str
+    classification: str | None
 
 
 @dataclass(frozen=True)
-class Reviewed:
-    pr: PullRequest
-    assessment: Assessment | None
+class Classified:
+    snapshot: PrSnapshot
+    classification: Classification | None
     error: str | None
 
 
 @dataclass(frozen=True)
-class Recommended:
-    reviewed: Reviewed
-    policy: Decision
-    recommendation: Recommendation | None
+class Reviewed:
+    classified: Classified
+    assessment: Assessment | None
     error: str | None
 
 
@@ -92,61 +95,63 @@ async def run_workflow(
     repo: SimulatedRepository, pr_id: str, agents: Agents, *, simulate_merge: bool = False,
     trace: Trace | None = None,
 ) -> WorkflowResult:
+    return await assess_snapshot(PrSnapshot(repo.snapshot(pr_id)), agents, repo=repo,
+                                 simulate_merge=simulate_merge, trace=trace)
+
+
+async def assess_snapshot(
+    snapshot: PrSnapshot, agents: Agents, *, repo: SimulatedRepository | None = None,
+    simulate_merge: bool = False, trace: Trace | None = None,
+) -> WorkflowResult:
+    if (snapshot.live and repo is not None) or (simulate_merge and repo is None):
+        raise ValueError("simulation requires a fixture repository")
     trace = trace if trace is not None else Trace()
 
-    @executor(id="risk-review")
-    async def review(pr: PullRequest, ctx: WorkflowContext[Reviewed]) -> None:
-        assessment, error = None, None
+    @executor(id="change-classification")
+    async def classify(snapshot: PrSnapshot, ctx: WorkflowContext[Classified]) -> None:
         try:
-            with trace.span("pr.risk_review") as annotate:
-                assessment = await asyncio.to_thread(agents.assess, pr)
-                annotate(risk=assessment.risk, confidence=assessment.confidence, contract=assessment.contract)
+            with trace.span("pr.change_classification") as annotate:
+                classification = await asyncio.to_thread(agents.classify, snapshot)
+                annotate(category=classification.category)
+            with trace.span("pr.classification_handoff"):
+                classification.verify(snapshot)
+            message = Classified(snapshot, classification, None)
+        except ValueError:
+            message = Classified(snapshot, None, "invalid_classification")
+        except AgentUnavailable:
+            message = Classified(snapshot, None, "change_classifier_unavailable")
+        await ctx.send_message(message)
+
+    @executor(id="risk-review")
+    async def review(classified: Classified, ctx: WorkflowContext[Reviewed]) -> None:
+        assessment, error = None, classified.error
+        try:
+            if classified.classification is not None:
+                with trace.span("pr.risk_review") as annotate:
+                    assessment = await asyncio.to_thread(agents.assess, classified.snapshot, classified.classification)
+                    annotate(risk=assessment.risk, confidence=assessment.confidence, contract=assessment.contract)
         except ValueError:
             error = "invalid_assessment"
         except AgentUnavailable:
             error = "risk_reviewer_unavailable"
-        await ctx.send_message(Reviewed(pr, assessment, error))
+        await ctx.send_message(Reviewed(classified, assessment, error))
 
-    @executor(id="merge-recommendation")
-    async def recommend(reviewed: Reviewed, ctx: WorkflowContext[Recommended]) -> None:
-        pr, assessment, error = reviewed.pr, reviewed.assessment, reviewed.error
-        recommendation = None
-        evaluated = None
-
-        def consult_policy() -> Decision:
-            nonlocal evaluated
-            with trace.span("pr.policy") as annotate:
-                evaluated = check_policy(pr, assessment, pr.sha)
-                annotate(outcome=evaluated.outcome, reason=evaluated.reason)
-                return evaluated
-
-        if assessment is not None:
-            try:
-                with trace.span("pr.merge_decision") as annotate:
-                    recommendation = await asyncio.to_thread(agents.recommend, assessment, consult_policy)
-                    if evaluated is None:
-                        raise ValueError("merge decision bypassed policy")
-                    annotate(action=recommendation.action)
-            except ValueError:
-                recommendation, error = None, "invalid_recommendation"
-            except AgentUnavailable:
-                recommendation, error = None, "merge_decision_unavailable"
-
-        policy = evaluated if evaluated is not None else consult_policy()
-        await ctx.send_message(Recommended(reviewed, policy, recommendation, error))
-
-    @executor(id="finalize-simulation")
-    async def finalize(decided: Recommended, ctx: WorkflowContext[None, dict]) -> None:
-        pr, assessment = decided.reviewed.pr, decided.reviewed.assessment
-        recommendation, error, outcome = decided.recommendation, decided.error, decided.policy
-        if outcome.reason == "assessment_invalid" and error is not None:
-            outcome = Decision("needs human review", error)
-        if outcome.outcome == "eligible":
-            if error is not None:
-                outcome = Decision("needs human review", error)
-            elif recommendation is None or recommendation.action != "recommend_merge":
-                outcome = Decision("needs human review", "agent_escalated")
-            elif not simulate_merge:
+    @executor(id="policy-decision")
+    async def decide(reviewed: Reviewed, ctx: WorkflowContext[None, dict]) -> None:
+        classified, assessment, error = reviewed.classified, reviewed.assessment, reviewed.error
+        pr, live, classification = classified.snapshot.pr, classified.snapshot.live, classified.classification
+        with trace.span("pr.policy") as annotate:
+            options = {"allowed_paths": DEMO_PATHS} if live else {}
+            policy = check_policy(pr, assessment, pr.sha, scope_reason=classified.snapshot.scope_reason,
+                                  evidence_gap=classified.snapshot.evidence_gap, **options)
+            if policy.reason == "assessment_invalid" and error is not None:
+                policy = Decision("needs human review", error)
+            if policy.outcome == "eligible" and classification and classification.unknowns:
+                policy = Decision("needs human review", "classification_uncertain")
+            annotate(outcome=policy.outcome, reason=policy.reason)
+        outcome = policy
+        if policy.outcome == "eligible" and repo is not None:
+            if not simulate_merge:
                 outcome = Decision("needs human review", "recommendation_only")
             elif assessment is not None:
                 with trace.span("pr.simulated_merge") as annotate:
@@ -161,30 +166,33 @@ async def run_workflow(
             "revision_changed": "Reassess the current head.",
             "recommendation_only": "Use the recommendation for manual review; simulation is disabled.",
         }
-        next_step = "None; no real repository was changed." if outcome.outcome == "merged" else next_steps.get(
-            outcome.reason, "Review the evidence and resolve the stated blocker.",
-        )
+        next_steps["policy_passed"] = "Review the recommendation in GitHub; no merge was performed."
+        next_step = ("None; no real repository was changed." if outcome.outcome == "merged" else
+                     next_steps.get(outcome.reason, "Review the evidence and resolve the stated blocker."))
         summary = Summary(pr.id, pr.sha, outcome.outcome, outcome.reason, next_step)
-        with trace.span("pr.summary_upsert"):
-            repo.comment(summary)
+        if repo is not None:
+            with trace.span("pr.summary_upsert"):
+                repo.comment(summary)
         result: WorkflowResult = {
             "pr_id": summary.pr_id, "assessed_sha": summary.assessed_sha, "outcome": summary.outcome,
             "reason": summary.reason, "next_step": summary.next_step, "trace_id": trace.id,
             "policy_version": POLICY_VERSION, "contract_check": statuses["contract"],
-            "recommendation": recommendation.action if recommendation else None, "agent_error": error,
+            "recommendation": "recommend_merge" if policy.outcome == "eligible" else "human_review",
+            "agent_error": error, "policy_outcome": policy.outcome, "policy_reason": policy.reason,
+            "classification": classification.category if classification else None,
         }
         await ctx.yield_output(result)
 
     graph = (
-        WorkflowBuilder(start_executor=review, output_from=[finalize], name="pr-auto-merge")
-        .add_edge(review, recommend)
-        .add_edge(recommend, finalize)
+        WorkflowBuilder(start_executor=classify, output_from=[decide], name="pr-auto-merge")
+        .add_edge(classify, review)
+        .add_edge(review, decide)
         .build()
     )
-    pr = repo.snapshot(pr_id)
+    pr = snapshot.pr
     statuses = evidence_statuses(pr)
     with trace.span(
-        "pr.workflow", pr_id=pr_id, assessed_sha=pr.sha, policy_version=POLICY_VERSION,
+        "pr.workflow", pr_id=pr.id, assessed_sha=pr.sha, policy_version=POLICY_VERSION,
         max_risk=MAX_RISK, min_confidence=MIN_CONFIDENCE, simulate_merge=simulate_merge, sdk_retries=0,
     ) as record:
         for key, evidence in evidence_items(pr).items():
@@ -192,7 +200,7 @@ async def run_workflow(
             if evidence is not None:
                 record(**{f"{key}.evidence_id": evidence.id})
         record(changes_requested=pr.changes_requested, blocking_thread=pr.blocking_thread)
-        events = await graph.run(pr)
+        events = await graph.run(snapshot)
         outputs = events.get_outputs()
         if len(outputs) != 1:
             raise RuntimeError("The workflow did not produce exactly one result")
@@ -229,13 +237,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--register-hosted-agents requires --agent-mode foundry")
     if args.simulate_merge and (args.fixture_input or args.assessment_only or args.register_hosted_agents):
         parser.error("--simulate-merge requires a full workflow run")
+    snapshot = PrSnapshot(cases[args.case])
     if args.fixture_input:
-        print(json.dumps(asdict(cases[args.case]), indent=2))
+        print(json.dumps(reviewer_input(snapshot, LocalAgents().classify(snapshot)), indent=2))
         return 0
 
     def execute(agents: Agents, trace: Trace) -> dict:
         if args.assessment_only:
-            return asdict(agents.assess(cases[args.case]))
+            classification = agents.classify(snapshot)
+            classification.verify(snapshot)
+            return asdict(agents.assess(snapshot, classification))
         return run(
             SimulatedRepository(cases), args.case, agents, simulate_merge=args.simulate_merge, trace=trace,
         )
@@ -260,9 +271,7 @@ def main(argv: list[str] | None = None) -> int:
             endpoint, os.environ.get("MODEL_DEPLOYMENT_NAME", "gpt-5.4"), hosted_names=args.register_hosted_agents,
         ) as agents:
             if args.register_hosted_agents:
-                output = {"agents": [
-                    agents.register("risk-reviewer"), agents.register("merge-decision"),
-                ]}
+                output = {"agents": [agents.register(role) for role in ROLES]}
             else:
                 output = execute(agents, trace)
     else:

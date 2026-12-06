@@ -1,0 +1,25 @@
+name: PR intake demo
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    branches: [demo/pr-intake-base]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+  id-token: write
+
+concurrency:
+  group: pr-intake-demo-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pilot:
+    name: pilot
+    if: >-
+      github.repository == 'voodoo-patch/FrontierWeekHack' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["demo/pr-intake-minor-pass","demo/pr-intake-minor-contract-fail","demo/pr-intake-major-contract-fail"]'), github.head_ref)
+    uses: voodoo-patch/FrontierWeekHack/.github/workflows/pr-intake-reusable.yml@demo/pr-intake-base

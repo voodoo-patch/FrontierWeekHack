@@ -4,7 +4,7 @@ from math import isfinite
 from typing import Literal
 
 
-POLICY_VERSION = "synthetic-pilot-v1"
+POLICY_VERSION = "dependency-pilot-v2"
 MAX_RISK = 0.30
 MIN_CONFIDENCE = 0.85
 ALLOWED_DEPENDENCIES = frozenset({"example-logger", "example-serializer"})
@@ -129,7 +129,11 @@ def contract_status(pr: PullRequest) -> Contract:
     return "no_impact_detected" if status == "pass" else "unknown"
 
 
-def check_policy(pr: PullRequest, assessment: Assessment | None, expected_sha: str) -> Decision:
+def check_policy(
+    pr: PullRequest, assessment: Assessment | None, expected_sha: str, *,
+    allowed_paths: frozenset[str] = ALLOWED_PATHS, scope_reason: str | None = None,
+    evidence_gap: str | None = None,
+) -> Decision:
     if pr.sha != expected_sha or (assessment is not None and assessment.sha != expected_sha):
         return Decision("needs human review", "revision_changed")
 
@@ -140,13 +144,18 @@ def check_policy(pr: PullRequest, assessment: Assessment | None, expected_sha: s
         (pr.changes_requested, "changes_requested"),
         (pr.blocking_thread, "unresolved_blocking_thread"),
         (any(p == d or p.startswith(d + "/") for p in pr.paths for d in PROTECTED_PATHS), "protected_path"),
-        (pr.caller != "dependabot[bot]" or pr.dependency not in ALLOWED_DEPENDENCIES, "not_allowlisted"),
-        (category not in ("minor", "patch"), "version_out_of_scope"),
-        (not pr.paths or not set(pr.paths) <= ALLOWED_PATHS, "paths_out_of_scope"),
     )
     for blocked, reason in blockers:
         if blocked:
             return Decision("blocked", reason)
+    if scope_reason:
+        return Decision("needs human review", scope_reason)
+    if pr.dependency not in ALLOWED_DEPENDENCIES:
+        return Decision("blocked", "not_allowlisted")
+    if category not in ("minor", "patch"):
+        return Decision("blocked", "version_out_of_scope")
+    if not pr.paths or not set(pr.paths) <= allowed_paths:
+        return Decision("blocked", "paths_out_of_scope")
 
     statuses = evidence_statuses(pr)
     for key, status in statuses.items():
@@ -154,6 +163,8 @@ def check_policy(pr: PullRequest, assessment: Assessment | None, expected_sha: s
             return Decision("blocked", f"{key}_fail")
     if pr.visible_api_change or (assessment is not None and assessment.contract == "known_impact"):
         return Decision("blocked", "known_contract_impact")
+    if evidence_gap:
+        return Decision("needs human review", evidence_gap)
     for key, status in statuses.items():
         if status != "pass":
             return Decision("needs human review", f"{key}_{status}")

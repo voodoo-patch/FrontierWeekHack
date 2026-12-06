@@ -4,3 +4,4 @@ azure-ai-projects==2.11.0
 azure-identity>=1.15.0,<2
 azure-monitor-opentelemetry>=1.8.7,<2
 python-dotenv>=1.0.0,<2
+pydantic>=2.0,<3

@@ -10,8 +10,9 @@ from starlette.responses import JSONResponse
 
 from .agents import Agents, LocalAgents, foundry_agents
 from .fixtures import load_cases
+from .snapshot import DemoSnapshot
 from .telemetry import Trace
-from .workflow import SimulatedRepository, run_workflow
+from .workflow import SimulatedRepository, assess_snapshot, run_workflow
 
 
 AZURE_HOST = "PR_AUTO_MERGE_HOSTED"
@@ -24,12 +25,28 @@ def create_host(agent_scope: Callable[[], ContextManager[Agents]]) -> Invocation
 
     @host.invoke_handler
     async def invoke(request: Request) -> JSONResponse:
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 256_000:
+                return JSONResponse({"error": "Payload exceeds the demo limit"}, status_code=413)
+            body.extend(chunk)
         try:
-            data = await request.json()
+            data = json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
             return JSONResponse({"error": "Expected a JSON request body"}, status_code=400)
+        if isinstance(data, dict) and set(data) == {"demo_snapshot"}:
+            try:
+                snapshot = DemoSnapshot.model_validate(data["demo_snapshot"]).to_snapshot()
+            except ValueError:
+                return JSONResponse({"error": "Invalid versioned demo snapshot"}, status_code=400)
+            with agent_scope() as agents:
+                result = await assess_snapshot(snapshot, agents, trace=Trace(tracer))
+            return JSONResponse(
+                {**result, "recommendation_only": True}, status_code=502 if result["agent_error"] else 200,
+            )
         if not isinstance(data, dict) or set(data) - {"case", "simulate_merge"}:
-            return JSONResponse({"error": "Only case and simulate_merge are accepted"}, status_code=400)
+            return JSONResponse({"error": "Expected demo_snapshot alone or case with optional simulate_merge"},
+                                status_code=400)
         case = data.get("case")
         simulate_merge = data.get("simulate_merge", False)
         if not isinstance(case, str) or case not in cases:

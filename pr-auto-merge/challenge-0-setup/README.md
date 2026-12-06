@@ -21,10 +21,12 @@ For real agent calls, install [Azure CLI](https://learn.microsoft.com/cli/azure/
 
 If Azure reports `InsufficientQuota`, check the available quota for the model and deployment type in the target subscription. When Azure reports **zero available units**, reducing capacity cannot create a new deployment: reuse an existing deployment, choose an Agent Service-compatible model with available quota, or [request more quota](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/quota). If Azure shows some quota but less than the default 10 units, set `MODEL_SKU_CAPACITY` to a supported positive capacity within the available quota before deploying. A failed deployment can leave a newly created lab resource group; review the reported group before retrying and only clean up that dedicated group if you no longer need it.
 
-Verify the endpoint and the reviewer:
+Verify the endpoint, classifier handoff, and reviewer:
 
 ```text
 python -m prototype.workflow --agent-mode foundry --assessment-only --case minor-pass
 ```
 
 The response must include the fixture's exact SHA, category `minor`, and contract status `no_impact_detected`. If you provisioned a dedicated group, run `bash cleanup.sh <subscription-id> <resource-group>` from `pr-auto-merge` when you finish. The script verifies the lab tag and asks you to type the exact group name before deleting anything. Never use it to clean up an existing shared project.
+
+For the optional live GitHub demo, a repository maintainer also needs to publish the isolated demo base and configure a narrowly scoped Entra federated identity. These are separate from the local setup; see [Challenge 4](../challenge-4-deploy/README.md).

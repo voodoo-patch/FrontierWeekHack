@@ -2,23 +2,17 @@ import json
 import unittest
 from contextlib import contextmanager
 from dataclasses import asdict, replace
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from prototype.agents import AgentUnavailable, FoundryAgents, LocalAgents, Recommendation
+from prototype.agents import AgentUnavailable, FoundryAgents, LocalAgents
 from prototype.fixtures import load_cases
-from prototype.policy import MAX_RISK, MIN_CONFIDENCE, Assessment, Decision, Evidence
+from prototype.policy import MAX_RISK, MIN_CONFIDENCE, Assessment, Evidence
+from prototype.snapshot import PrSnapshot
 from prototype.workflow import SimulatedRepository, run
 
 
 NEW_SHA = "9" * 40
-
-
-class FavorableAgent(LocalAgents):
-    def recommend(self, assessment, policy):
-        policy()
-        return Recommendation("recommend_merge", "Always says yes")
 
 
 class PrototypeTests(unittest.TestCase):
@@ -29,7 +23,7 @@ class PrototypeTests(unittest.TestCase):
 
     def attempt(self, pr, agents=None, **options):
         self.repo.update(pr)
-        return run(self.repo, pr.id, agents or FavorableAgent(), simulate_merge=True, **options)
+        return run(self.repo, pr.id, agents or LocalAgents(), simulate_merge=True, **options)
 
     def test_paired_minor_updates_have_different_execution_outcomes(self):
         passed = self.attempt(self.clean, LocalAgents())
@@ -51,7 +45,6 @@ class PrototypeTests(unittest.TestCase):
             (replace(self.clean, paths=(".github/settings.yml",)), "protected_path"),
             (replace(self.clean, paths=("src/index.ts",)), "paths_out_of_scope"),
             (replace(self.clean, dependency="unlisted-library"), "not_allowlisted"),
-            (replace(self.clean, caller="untrusted[bot]"), "not_allowlisted"),
             (self.cases["major-contract-fail"], "version_out_of_scope"),
             (replace(self.clean, after=self.clean.before), "version_out_of_scope"),
             (replace(self.clean, ci=replace(passing_ci, status="fail")), "ci_fail"),
@@ -63,6 +56,10 @@ class PrototypeTests(unittest.TestCase):
                 result = self.attempt(pr)
                 self.assertEqual((result["outcome"], result["reason"]), ("blocked", reason))
         self.assertEqual(self.repo.merged, {})
+
+    def test_author_does_not_change_eligibility(self):
+        manual_pr = replace(self.clean, caller="human-contributor")
+        self.assertEqual(self.attempt(manual_pr)["outcome"], "merged")
 
     def test_missing_stale_or_irrelevant_evidence_escalates(self):
         for pr, reason in [
@@ -88,22 +85,23 @@ class PrototypeTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 repo = self.repo
 
-                class UpdateAfterConsult(LocalAgents):
-                    def recommend(self, assessment, policy):
-                        recommendation = super().recommend(assessment, policy)
+                class UpdateDuringReview(LocalAgents):
+                    def assess(self, snapshot, classification):
                         repo.update(new_state)
-                        return recommendation
+                        return super().assess(snapshot, classification)
 
-                result = self.attempt(self.clean, UpdateAfterConsult())
+                result = self.attempt(self.clean, UpdateDuringReview())
                 self.assertEqual(result["assessed_sha"], self.clean.sha)
                 self.assertEqual(result["reason"], reason)
                 self.assertEqual(repo.merged, {})
 
     def test_thresholds_and_assessment_binding(self):
-        baseline = LocalAgents().assess(self.clean)
+        snapshot = PrSnapshot(self.clean)
+        local = LocalAgents()
+        baseline = local.assess(snapshot, local.classify(snapshot))
 
-        class OverrideAssessment(FavorableAgent):
-            def assess(self, pr):
+        class OverrideAssessment(LocalAgents):
+            def assess(self, snapshot, classification):
                 return assessment
 
         for assessment, reason in [
@@ -122,23 +120,28 @@ class PrototypeTests(unittest.TestCase):
         self.assertEqual(self.attempt(patch, OverrideAssessment())["outcome"], "merged")
 
     def test_invalid_or_unavailable_agent_fails_closed(self):
-        baseline = json.loads(json.dumps(asdict(LocalAgents().assess(self.clean))))
+        local, snapshot = LocalAgents(), PrSnapshot(self.clean)
+        baseline = json.loads(json.dumps(asdict(local.assess(snapshot, local.classify(snapshot)))))
 
         class Malformed(LocalAgents):
-            def assess(self, pr):
+            def assess(self, snapshot, classification):
                 return Assessment.parse({**baseline, "risk": float("nan")})
 
-        class SkipsTool(LocalAgents):
-            def recommend(self, assessment, policy):
-                return Recommendation("recommend_merge", "Did not check policy")
+        class ContradictsEvidence(LocalAgents):
+            def classify(self, snapshot):
+                result = super().classify(snapshot)
+                return result.model_copy(update={"category": "docs_only", "subtype": None})
+
+            def assess(self, snapshot, classification):
+                raise AssertionError("Invalid classifications must not reach the reviewer")
 
         class Offline(LocalAgents):
-            def assess(self, pr):
+            def assess(self, snapshot, classification):
                 raise AgentUnavailable("APIConnectionError")
 
         for agent, reason in [
             (Malformed(), "invalid_assessment"),
-            (SkipsTool(), "invalid_recommendation"),
+            (ContradictsEvidence(), "invalid_classification"),
             (Offline(), "risk_reviewer_unavailable"),
         ]:
             with self.subTest(reason=reason):
@@ -174,39 +177,23 @@ class PrototypeTests(unittest.TestCase):
         self.assertEqual(events["pr.simulated_merge"]["current_sha"], pr.sha)
         self.assertNotIn(pr.text, json.dumps(events))
 
-    def test_portal_dataset_matches_fixture_contract_and_category(self):
-        rows = [json.loads(row) for row in Path(__file__).with_name("eval_portal.jsonl").read_text(
-            encoding="utf-8",
-        ).splitlines()]
-        self.assertEqual({json.loads(row["query"])["id"] for row in rows}, set(self.cases))
-        for row in rows:
-            fixture = json.loads(row["query"])
-            pr = self.cases[fixture["id"]]
-            expected = json.loads(row["ground_truth"])
-            self.assertEqual(fixture, json.loads(json.dumps(asdict(pr))))
-            self.assertEqual(
-                expected, {key: getattr(LocalAgents().assess(pr), key) for key in expected},
-            )
-
-    def test_sdk_policy_call_receives_only_host_result(self):
+    def test_sdk_requests_strict_output_without_policy_tool(self):
         client = Mock()
         client.conversations.create.return_value.id = "conversation"
-        agents = FoundryAgents(Mock(), client, "test-model")
-        agents.register = Mock(return_value={"name": "agent", "type": "agent_reference"})
-        call = SimpleNamespace(type="function_call", name="check_merge_policy", arguments="{}", call_id="tool-call")
+        project = Mock()
+        project.agents.create_version.return_value = SimpleNamespace(name="classifier", version="1")
+        agents = FoundryAgents(project, client, "test-model")
         final = SimpleNamespace(
-            output=[], status="completed", output_text='{"action":"human_review","reason":"contract failed"}',
+            output=[], status="completed", output_text='{"category":"dependency_update"}',
         )
-        client.responses.create.side_effect = [SimpleNamespace(output=[call]), final]
-        result = agents._invoke("merge-decision", {}, lambda: Decision("blocked", "contract_fail"))
-        self.assertEqual(result["action"], "human_review")
-        followup = client.responses.create.call_args.kwargs["input"]
-        self.assertEqual(json.loads(followup[0]["output"]), {"outcome": "blocked", "reason": "contract_fail"})
+        client.responses.create.return_value = final
+        self.assertEqual(agents._invoke("change-classifier", {})["category"], "dependency_update")
+        client.responses.create.assert_called_once()
+        settings = project.agents.create_version.call_args.kwargs["definition"].as_dict()
+        self.assertIs(settings["text"]["format"]["strict"], True)
+        self.assertNotIn("tools", settings)
         client.conversations.delete.assert_called_once_with(conversation_id="conversation")
 
-        call.arguments = '{"sha":"untrusted"}'
-        client.responses.create.side_effect = [SimpleNamespace(output=[call])]
-        policy = Mock()
+        final.output = [SimpleNamespace(type="function_call")]
         with self.assertRaises(ValueError):
-            agents._invoke("merge-decision", {}, policy)
-        policy.assert_not_called()
+            agents._invoke("change-classifier", {})
