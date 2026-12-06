@@ -13,7 +13,7 @@ python -m prototype.workflow --case minor-contract-fail --simulate-merge
 
 The first returns `merged` / `policy_passed`; the second returns `blocked` / `contract_fail`. Add `--agent-mode foundry` to use your model-backed agents on the same fixtures, or omit `--simulate-merge` for recommendation-only mode. `--assessment-only` still runs just the reviewer.
 
-The fixture path rechecks the assessed SHA and current evidence before calling the in-memory merge stub. It upserts one simulated summary per PR. The live path never calls this stub or writes a GitHub comment.
+The fixture path rechecks the assessed SHA and current evidence before calling the in-memory merge stub. It upserts one simulated summary per PR. The hosted graph never writes to GitHub; separate Actions jobs handle live comments and opt-in merging.
 
 ## Test the host locally
 
@@ -69,29 +69,48 @@ The smoke command calls the authenticated Invocations endpoint with the passing 
 
 ## Run the GitHub Actions demo
 
-1. A maintainer publishes the trusted implementation on `demo/pr-intake-base` in `voodoo-patch/FrontierWeekHack`, without modifying `main`. Add a `.github/CODEOWNERS` rule of the form `/pr-auto-merge/demo/npm/ @reviewer` for a consenting reviewer with write access who will not author the demo PRs. Keep the demo base under trusted maintainer control. Pin the caller workflow to the reviewed reusable workflow SHA when publishing and match the credential to that exact ref.
-2. Run the [OIDC setup script](#configure-and-troubleshoot-azure-authentication) to provision the Actions identity and grant access to the dedicated hosted agent. If exact workflow binding isn't available in the tenant, don't enable the integration.
-3. From the trusted demo base, prepare one branch per case: `demo/pr-intake-minor-pass`, `demo/pr-intake-minor-contract-fail`, and `demo/pr-intake-major-contract-fail`. On each branch, run `python -m prototype.demo_case <case>` from `pr-auto-merge`; commit only the two demo npm files. For an explicit `synchronize` event, open the PR against `demo/pr-intake-base` and push a follow-up commit (an empty commit suffices). Get real code-owner approval on the final head. Once reviews are in, rerun **all jobs** for that synchronization run so the attempt has both check results and updated review evidence.
-4. Inspect the `Recommend only` job summary for the exact assessed SHA, `policy_outcome`, `policy_reason`, and `trace_id`. Expect `eligible/policy_passed`, `blocked/contract_fail`, and `blocked/version_out_of_scope`, respectively, once evidence is complete. An eligible result does not merge. The major case also has a failed contract check, reported separately.
+1. A maintainer publishes the trusted implementation on `demo/pr-intake-base` in `voodoo-patch/FrontierWeekHack`, without modifying `main`. Add a `.github/CODEOWNERS` rule of the form `/pr-auto-merge/demo/npm/ @reviewer` for a consenting reviewer with write access who will not author the demo PRs. Keep the demo base under trusted maintainer control. Pin the caller to the reviewed reusable workflow's full commit SHA.
+2. Run the [OIDC setup script](#configure-and-troubleshoot-azure-authentication) to provision the Actions identity and grant access to the dedicated hosted agent. The standard demo credential stays valid when the caller is repinned.
+3. With the lab's Python environment active, Git configured to push to the repository, and `gh` signed in with write access, run [`create-demo-prs.ps1`](create-demo-prs.ps1) from the repository root. It creates three separate head branches targeting `demo/pr-intake-base`, opens the PRs, then pushes one empty commit per PR to trigger `synchronize`. It doesn't switch your current checkout, update `main`, or overwrite existing demo branches. If a previous attempt published some branches or PRs, inspect and finish those manually. Get real code-owner approval on the final heads, then rerun **all jobs** for each synchronization run so the attempt has both check results and updated review evidence.
+4. Inspect the PR timeline for the recommendation comment and the `Recommend only` job summary for the exact assessed SHA, `policy_outcome`, `policy_reason`, and `trace_id`. Expect `eligible/policy_passed`, `blocked/contract_fail`, and `blocked/version_out_of_scope`, respectively, once evidence is complete. The major case also has a failed contract check, reported separately. The reporter updates the same bot comment on subsequent assessments. Live merging is off by default.
 
-The test jobs read the actual PR changes but run only the vetted serializer and logger versions from the trusted demo base. Keep demo heads up to date with the base so the tested catalog matches their merge base. CI and contract jobs bind their output to the head and base they assessed. The recommendation job checks their exact names and run/attempt, then re-reads GitHub evidence before reporting. A missing check, renamed job, unavailable permission proof, or stale approval cannot grant eligibility. No job writes GitHub PRs or checks through the API.
+```powershell
+.\pr-auto-merge\challenge-4-deploy\create-demo-prs.ps1 -WhatIf
+```
+
+Remove `-WhatIf` to publish. The `pull_request.branches` filter matches the **target branch**, not the three head branches (`demo/pr-intake-minor-pass`, `demo/pr-intake-minor-contract-fail`, and `demo/pr-intake-major-contract-fail`). All three PRs can run against the same isolated base; there's no need to widen the filter to `demo/*`. Runs are grouped by PR number, so different PRs don't cancel each other.
+
+The test jobs read the actual PR changes but run only the vetted serializer and logger versions from the trusted demo base. Keep demo heads up to date with the base so the tested catalog matches their merge base. CI and contract jobs bind their output to the head and base they assessed. The recommendation job checks their exact names and run/attempt, then re-reads GitHub evidence before reporting. A missing check, renamed job, unavailable permission proof, or stale approval cannot grant eligibility. The Azure-authenticated job keeps a read-only GitHub token. The reporter can write comments but cannot merge.
+
+### Enable live merging for the demo
+
+1. On `demo/pr-intake-base`, commit the reviewed `pr-intake-reusable.yml` and its Python changes first. Use `git rev-parse HEAD` to get that commit's full SHA. In a second commit, update the `uses:` pin in `pr-intake-demo.yml` to that SHA and publish both commits. Update Entra only if still using the optional SHA-bound credential. Refresh any demo heads created before the base changed and get approval on their final revisions.
+2. Protect `demo/pr-intake-base` with required CI/contract checks, approvals (including code owners), conversation resolution, and the requirement for heads to be up to date. Don't give GitHub Actions bypass access. These protections also cover changes to the base or review state between the workflow's final read and GitHub's merge.
+3. Check the blocked cases before merging the happy path, since a merge advances the demo base. When ready, set the **repository** Actions variable `PR_DEMO_AUTO_MERGE` to exactly `true` under **Settings → Secrets and variables → Actions → Variables**. Rerun **all jobs** for the eligible PR after reviews are in. The merge job uses the same run attempt to re-read the evidence, skips any non-eligible decision, and sends the assessed head SHA to GitHub's normal merge API. The comment reports the actual result. GitHub's **Allow auto-merge** setting isn't needed.
+
+To return to comment-only mode, delete `PR_DEMO_AUTO_MERGE` or set it to `false`, and cancel any in-flight runs before they reach the merge step.
 
 ### Configure and troubleshoot Azure authentication
 
 After deploying `pr-auto-merge-workflow-v2` and publishing the caller with the reviewed reusable workflow SHA, run [`setup-github-oidc.ps1`](setup-github-oidc.ps1) from the repository root in PowerShell. Sign in with `az login` and `gh auth login`, and select the project's subscription with `az account set --subscription <subscription-id>`. The Azure account needs permission to create the Entra app and service principal, configure its federation, and assign the agent-scoped role. Writing repository variables also requires the corresponding GitHub permission.
 
+The script verifies the SHA pin in the **published** `pr-intake-demo.yml`. No `-WorkflowSha` argument is needed for the standard demo credential.
+
 ```powershell
 .\pr-auto-merge\challenge-4-deploy\setup-github-oidc.ps1 `
   -ProjectResourceId '<Foundry project ARM resource ID>' `
-  -WorkflowSha '<40-character SHA pinned in pr-intake-demo.yml>' `
   -SetGitHubVariables -WhatIf
 ```
 
-Remove `-WhatIf` to provision. The script creates a dedicated single-tenant app and service principal, adds a [flexible federated credential](https://learn.microsoft.com/entra/workload-id/workload-identities-set-up-flexible-federated-identity-credential) through Microsoft Graph (preview), and grants **Foundry Agent Consumer** only on `pr-auto-merge-workflow-v2`. It creates no client secret and doesn't modify the caller workflow or any repository OIDC settings. Rerunning with the same inputs reuses the identity and grant; it refuses to replace different trust or variable values.
+Remove `-WhatIf` to provision. The script creates or reuses a dedicated single-tenant app and service principal, creates a [standard federated credential](https://learn.microsoft.com/entra/workload-id/workload-identities-github-immutable-subjects#create-a-federated-identity-credential-for-the-immutable-subject), and grants **Foundry Agent Consumer** only on `pr-auto-merge-workflow-v2`. It creates no client secret and doesn't modify the caller workflow or any repository OIDC settings. Rerunning with the same inputs reuses the identity and grant; it refuses to replace different trust or variable values.
+
+New apps use a short tag derived from the repository ID and full agent scope. The script still recognizes apps tagged by the previous version and always grants access at the full agent scope.
 
 If a maintainer will set the GitHub variables separately, omit `-SetGitHubVariables`. The script prints `PR_DEMO_AZURE_CLIENT_ID`, `PR_DEMO_AZURE_TENANT_ID`, and `PR_DEMO_FOUNDRY_PROJECT_ENDPOINT` for use in **Settings → Secrets and variables → Actions → Variables**. These are configuration identifiers, not credentials.
 
-The trust checks GitHub's issuer, the `api://AzureADTokenExchange` audience, the exact `sub`, the numeric repository and owner IDs, and the **called** workflow's `job_workflow_ref` at the reviewed SHA. If the actual PR subject differs from `repo:voodoo-patch/FrontierWeekHack:pull_request`, pass it with `-GitHubSubject`. Use the claim values shown by `azure/login`; never print the token itself. When changing the workflow SHA or subject, review and explicitly remove the old federated credential before rerunning setup rather than adding broader trust.
+The standard credential matches GitHub's issuer, the `api://AzureADTokenExchange` audience, and the exact [immutable PR subject](https://docs.github.com/actions/reference/security/oidc#immutable-subject-claims): `repo:voodoo-patch@24210115/FrontierWeekHack@1478003248:pull_request`. It does not verify which workflow requested the token, so any job that can obtain that subject can invoke the dedicated agent. GitHub still uses the caller's SHA pin, and GitHub write permissions remain separate. For stricter Entra trust, pass `-WorkflowSha` with the same full SHA as the published caller. This opts into a [flexible credential](https://learn.microsoft.com/entra/workload-id/workload-identities-set-up-flexible-federated-identity-credential) bound to the exact `job_workflow_ref`; repinning then requires an Entra update. Use `-GitHubSubject` only if the actual subject shown by `azure/login` differs. Never print the token itself.
+
+To switch an existing demo from SHA-bound to standard trust, remove only the old `trusted-pr-intake` federated credential from the app identified by `PR_DEMO_AZURE_CLIENT_ID`. Keep the app, role assignment, and Actions variables. Rerun setup without `-WorkflowSha`. After the new credential propagates, rerun **all jobs** of the PR workflow so the recommendation job can use checks from the same attempt. Future workflow versions require only a new caller pin, not another Entra change.
 
 The login action exchanges GitHub's OIDC token for an Azure CLI session. `AzureCliCredential` then uses that session to obtain a Foundry token; `GH_TOKEN` is only for GitHub API reads. If `azure/login` reports no matching federated identity, check the issuer, audience, subject, and workflow ref. If the **Verify Foundry token acquisition** step fails, Azure CLI couldn't obtain a token for `https://ai.azure.com`. If token acquisition succeeds but the invocation returns HTTP 403, check the caller's agent-scoped role and allow time for the grant to propagate.
 

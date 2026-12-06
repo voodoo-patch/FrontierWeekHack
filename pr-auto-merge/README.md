@@ -2,7 +2,7 @@
 
 Routine dependency updates often wait for manual review even when they satisfy the team's merge policy. Build a Microsoft Foundry workflow that assesses an update, recommends the next step, and demonstrates when a deterministic tool would allow or stop a merge.
 
-The lab uses only synthetic changes, either as bundled fixtures or in scoped demo PRs on GitHub. The same Microsoft Agent Framework graph runs in the CLI and as a Foundry-hosted agent. Only the fixture path can opt in to an in-memory simulated merge. The GitHub Actions path is recommendation-only and cannot merge or comment. Start with local stand-ins to run without Azure credentials; use Foundry for model-backed calls.
+The lab uses only synthetic changes, either as bundled fixtures or in scoped demo PRs on GitHub. The same Microsoft Agent Framework graph runs in the CLI and as a Foundry-hosted agent. The fixture path can opt in to an in-memory simulated merge. GitHub Actions publishes one recommendation comment per demo PR and can [opt in to an exact-head merge](challenge-4-deploy/README.md#enable-live-merging-for-the-demo), which is off by default. Start with local stand-ins to run without Azure credentials; use Foundry for model-backed calls.
 
 | Challenge | What you'll do |
 |---|---|

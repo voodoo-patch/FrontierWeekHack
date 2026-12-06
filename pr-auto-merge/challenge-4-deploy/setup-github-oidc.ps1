@@ -5,12 +5,11 @@ param(
     [ValidatePattern('^/subscriptions/[0-9a-f-]{36}/resourceGroups/[^/?#]+/providers/Microsoft\.CognitiveServices/accounts/[a-z0-9_.-]+/projects/[a-z0-9_.-]+$')]
     [string] $ProjectResourceId,
 
-    [Parameter(Mandatory)]
     [ValidatePattern('^[0-9a-f]{40}$')]
     [string] $WorkflowSha,
 
     [ValidatePattern('^[a-zA-Z0-9_.:/@%+-]+$')]
-    [string] $GitHubSubject = 'repo:voodoo-patch/FrontierWeekHack:pull_request',
+    [string] $GitHubSubject,
 
     [switch] $SetGitHubVariables
 )
@@ -18,7 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = 'voodoo-patch/FrontierWeekHack'
 $workflowPath = '.github/workflows/pr-intake-reusable.yml'
-$workflowRef = "$repo/$workflowPath@$($WorkflowSha.ToLowerInvariant())"
+$workflowName = "$repo/$workflowPath"
 $agentName = 'pr-auto-merge-workflow-v2'
 $scope = "$ProjectResourceId/agents/$agentName"
 $role = 'Foundry Agent Consumer'
@@ -78,27 +77,44 @@ if ($repository.full_name -ne $repo -or $repository.id -notmatch '^[0-9]+$' -or
     $repository.owner.id -notmatch '^[0-9]+$') {
     throw 'Could not verify the immutable GitHub repository and owner IDs.'
 }
-$reusable = Invoke-GhJson @('api', '--hostname', 'github.com',
-    "repos/$repo/contents/${workflowPath}?ref=$($WorkflowSha.ToLowerInvariant())")
-if ($reusable.type -ne 'file' -or $reusable.path -cne $workflowPath) {
-    throw 'The reviewed workflow file must already exist on GitHub at the supplied SHA.'
+$ownerName, $repoName = $repository.full_name.Split('/')
+$immutableRepo = "repo:$ownerName@$($repository.owner.id)/$repoName@$($repository.id)"
+if (-not $PSBoundParameters.ContainsKey('GitHubSubject')) {
+    $GitHubSubject = "${immutableRepo}:pull_request"
+}
+if (-not $WorkflowSha -and -not $GitHubSubject.StartsWith("${immutableRepo}:", [StringComparison]::Ordinal)) {
+    throw 'Standard demo trust requires an immutable GitHub subject for this repository.'
 }
 $caller = Invoke-GhJson @('api', '--hostname', 'github.com',
     "repos/$repo/contents/.github/workflows/pr-intake-demo.yml?ref=demo%2Fpr-intake-base")
 $callerText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($caller.content))
-if ($callerText -cnotmatch "(?m)^[ \t]+uses:[ \t]+$([regex]::Escape($workflowRef))[ \t]*(?:#[^\r\n]*)?\r?$") {
-    throw "Publish pr-intake-demo.yml on demo/pr-intake-base with 'uses: $workflowRef' before setup."
+$pins = [regex]::Matches($callerText, "(?m)^[ \t]+uses:[ \t]+$([regex]::Escape($workflowName))@([a-f0-9]{40})[ \t]*(?:#[^\r\n]*)?\r?$")
+if ($pins.Count -ne 1) {
+    throw "Pin $workflowName to one full commit SHA in the published demo caller before setup."
+}
+$publishedSha = $pins[0].Groups[1].Value
+if ($WorkflowSha -and $publishedSha -cne $WorkflowSha.ToLowerInvariant()) {
+    throw "The published demo caller pins $publishedSha, not the requested -WorkflowSha $WorkflowSha."
+}
+$workflowRef = "$workflowName@$publishedSha"
+$reusable = Invoke-GhJson @('api', '--hostname', 'github.com',
+    "repos/$repo/contents/${workflowPath}?ref=$publishedSha")
+if ($reusable.type -ne 'file' -or $reusable.path -cne $workflowPath) {
+    throw 'The reusable workflow file must already exist on GitHub at the published SHA.'
 }
 
-# The marker distinguishes this script's dedicated app from unrelated apps with the same display name.
-$marker = "frontierweek-pr-intake:$($repository.id):$($scope.ToLowerInvariant())"
+# Hash the full identity to fit the Entra tag limit without changing existing app names.
+$legacyMarker = "frontierweek-pr-intake:$($repository.id):$($scope.ToLowerInvariant())"
 $hash = [Security.Cryptography.SHA256]::Create()
-try { $suffix = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($marker)), 0, 8).Replace('-', '').ToLowerInvariant() }
+try { $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($legacyMarker))).Replace('-', '').ToLowerInvariant() }
 finally { $hash.Dispose() }
-$appName = "frontierweek-pr-intake-$suffix"
+$marker = "frontierweek-pr-intake:$digest"
+Write-Host "Entra app tag: $marker"
+$appName = "frontierweek-pr-intake-$($digest.Substring(0, 16))"
 $apps = @(Invoke-AzJson @('ad', 'app', 'list', '--display-name', $appName) |
     Where-Object { $_.displayName -ceq $appName })
-if ($apps.Count -gt 1 -or ($apps.Count -eq 1 -and $marker -cnotin $apps[0].tags)) {
+if ($apps.Count -gt 1 -or
+    ($apps.Count -eq 1 -and $marker -cnotin $apps[0].tags -and $legacyMarker -cnotin $apps[0].tags)) {
     throw "The app name '$appName' is not unique to this setup. Inspect it in Entra before proceeding."
 }
 
@@ -122,16 +138,27 @@ if ($SetGitHubVariables) {
     }
 }
 
-$expression = "claims['sub'] eq '$GitHubSubject' and claims['repository_id'] eq '$($repository.id)' and claims['repository_owner_id'] eq '$($repository.owner.id)' and claims['job_workflow_ref'] eq '$workflowRef'"
 $credential = @{
     name = 'trusted-pr-intake'
     issuer = $issuer
     audiences = @($audience)
-    claimsMatchingExpression = @{ value = $expression; languageVersion = 1 }
+}
+$credentialVersion = 'v1.0'
+$trust = "standard GitHub OIDC for $GitHubSubject"
+if ($WorkflowSha) {
+    $credential.claimsMatchingExpression = @{
+        value = "claims['sub'] eq '$GitHubSubject' and claims['repository_id'] eq '$($repository.id)' and claims['repository_owner_id'] eq '$($repository.owner.id)' and claims['job_workflow_ref'] eq '$workflowRef'"
+        languageVersion = 1
+    }
+    $credentialVersion = 'beta'
+    $trust = "SHA-bound GitHub OIDC for $workflowRef"
+}
+else {
+    $credential.subject = $GitHubSubject
 }
 $target = "Entra app '$appName' and Foundry agent '$agentName' in project '$($project.name)'"
 if ($SetGitHubVariables) { $target += ", plus Actions variables on $repo" }
-if (-not $PSCmdlet.ShouldProcess($target, "Provision OIDC for $workflowRef")) { return }
+if (-not $PSCmdlet.ShouldProcess($target, "Provision $trust")) { return }
 
 $app = if ($apps.Count) { $apps[0] } else {
     New-GraphObject "$graph/v1.0/applications" @{
@@ -148,23 +175,31 @@ if ($app.appId -notmatch '^[0-9a-f-]{36}$' -or $app.signInAudience -ne 'AzureADM
     throw 'Could not verify a dedicated single-tenant Entra app with no passwords or certificates.'
 }
 
-$credentialUrl = "$graph/beta/applications/$($app.id)/federatedIdentityCredentials"
-$federation = Invoke-AzJson @('rest', '--method', 'get', '--url', $credentialUrl)
+$credentialPath = "applications/$($app.id)/federatedIdentityCredentials"
+# Inspect beta so a legacy claims-matching credential is visible during migration.
+$federation = Invoke-AzJson @('rest', '--method', 'get', '--url', "$graph/beta/$credentialPath")
 $existing = @($federation.value | Where-Object { $_ })
 if ($federation.'@odata.nextLink' -or $existing.Count -gt 1) {
     throw 'The dedicated Entra app has unexpected federated credentials. Inspect it before proceeding.'
 }
 if ($existing.Count -eq 1) {
     $current = $existing[0]
-    if ($current.name -cne $credential.name -or $current.issuer -cne $issuer -or $current.subject -or
+    $matchesTrust = if ($WorkflowSha) {
+        -not $current.subject -and
+            $current.claimsMatchingExpression.value -ceq $credential.claimsMatchingExpression.value -and
+            $current.claimsMatchingExpression.languageVersion -eq 1
+    }
+    else {
+        $current.subject -ceq $GitHubSubject -and -not $current.claimsMatchingExpression
+    }
+    if ($current.name -cne $credential.name -or $current.issuer -cne $issuer -or
         $current.audiences.Count -ne 1 -or $current.audiences[0] -cne $audience -or
-        $current.claimsMatchingExpression.value -cne $expression -or
-        $current.claimsMatchingExpression.languageVersion -ne 1) {
-        throw 'The existing federated credential differs from the requested trust. Review or remove it explicitly before changing the pinned workflow or subject.'
+        -not $matchesTrust) {
+        throw "The existing federated credential differs from requested $trust. Review and explicitly remove the old credential before rerunning setup; keep the app and its role assignment."
     }
 }
 else {
-    $null = New-GraphObject $credentialUrl $credential
+    $null = New-GraphObject "$graph/$credentialVersion/$credentialPath" $credential
 }
 
 $principal = @(Invoke-AzJson @('ad', 'sp', 'list', '--filter', "appId eq '$($app.appId)'"))

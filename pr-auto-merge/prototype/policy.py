@@ -129,11 +129,11 @@ def contract_status(pr: PullRequest) -> Contract:
     return "no_impact_detected" if status == "pass" else "unknown"
 
 
-def check_policy(
-    pr: PullRequest, assessment: Assessment | None, expected_sha: str, *,
+def check_merge_evidence(
+    pr: PullRequest, expected_sha: str, *, assessment: Assessment | None = None,
     allowed_paths: frozenset[str] = ALLOWED_PATHS, scope_reason: str | None = None,
     evidence_gap: str | None = None,
-) -> Decision:
+) -> Decision | None:
     if pr.sha != expected_sha or (assessment is not None and assessment.sha != expected_sha):
         return Decision("needs human review", "revision_changed")
 
@@ -168,10 +168,22 @@ def check_policy(
     for key, status in statuses.items():
         if status != "pass":
             return Decision("needs human review", f"{key}_{status}")
+    return None
 
+
+def check_policy(
+    pr: PullRequest, assessment: Assessment | None, expected_sha: str, *,
+    allowed_paths: frozenset[str] = ALLOWED_PATHS, scope_reason: str | None = None,
+    evidence_gap: str | None = None,
+) -> Decision:
+    blocker = check_merge_evidence(pr, expected_sha, assessment=assessment, allowed_paths=allowed_paths,
+                                   scope_reason=scope_reason, evidence_gap=evidence_gap)
+    if blocker is not None:
+        return blocker
     if assessment is None:
         return Decision("needs human review", "assessment_invalid")
-    if assessment.category != category or set(assessment.evidence) != set(evidence_ids(pr)):
+    if (assessment.category != version_category(pr.before, pr.after)
+            or set(assessment.evidence) != set(evidence_ids(pr))):
         return Decision("needs human review", "assessment_evidence_mismatch")
     if assessment.contract != "no_impact_detected" or assessment.unknowns:
         return Decision("needs human review", "assessment_uncertain")

@@ -1,0 +1,113 @@
+#Requires -Version 5.1
+[CmdletBinding(SupportsShouldProcess)]
+param()
+
+$ErrorActionPreference = 'Stop'
+$repo = 'voodoo-patch/FrontierWeekHack'
+$remote = "https://github.com/$repo.git"
+$base = 'demo/pr-intake-base'
+$cases = [ordered]@{
+    'minor-pass' = 'Minor logger upgrade (contract passes)'
+    'minor-contract-fail' = 'Minor serializer upgrade (contract fails)'
+    'major-contract-fail' = 'Major serializer upgrade (out of scope)'
+}
+$files = @(
+    'pr-auto-merge/demo/npm/package-lock.json',
+    'pr-auto-merge/demo/npm/package.json'
+)
+
+function Invoke-GitCommand {
+    param([string[]] $Arguments)
+    & git @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Git failed: $($Arguments -join ' ')." }
+}
+
+Get-Command git, gh, python | Out-Null
+$root = Invoke-GitCommand @('-C', $PSScriptRoot, 'rev-parse', '--show-toplevel')
+$heads = @($cases.Keys | ForEach-Object { "demo/pr-intake-$_" })
+$refs = @("refs/heads/$base") + @($heads | ForEach-Object { "refs/heads/$_" })
+$remoteHeads = @(Invoke-GitCommand (@('-C', $root, 'ls-remote', '--heads', $remote) + $refs))
+$baseEntry = @($remoteHeads | Where-Object { $_.EndsWith("`trefs/heads/$base") })
+if ($baseEntry.Count -ne 1) {
+    throw "Publish the trusted $base branch on $repo before creating demo PRs."
+}
+if ($remoteHeads.Count -ne 1) {
+    throw 'One or more demo head branches already exist. Inspect or finish those PRs rather than overwriting them.'
+}
+$baseSha = ($baseEntry[0] -split "`t")[0]
+$callerPath = '.github/workflows/pr-intake-demo.yml'
+$caller = & gh api --hostname github.com "repos/$repo/contents/${callerPath}?ref=$baseSha" --jq '.content'
+if ($LASTEXITCODE -ne 0 -or -not $caller) { throw "Could not read $callerPath from the published demo base." }
+$workflow = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($caller -join '')))
+$pinned = "^[ \t]+uses:[ \t]+$([regex]::Escape($repo))/.github/workflows/pr-intake-reusable\.yml@[a-f0-9]{40}[ \t]*(?:#[^\r\n]*)?\r?$"
+if ($workflow -cnotmatch "(?m)$pinned") {
+    throw "Pin the reusable workflow to its reviewed commit SHA in $callerPath on $base first."
+}
+$canPush = & gh api --hostname github.com "repos/$repo" --jq '.permissions.push'
+if ($LASTEXITCODE -ne 0 -or $canPush -ne 'true') {
+    throw "Sign in to gh with an account that can push to $repo and create same-repository PRs."
+}
+
+if (-not $PSCmdlet.ShouldProcess("$repo -> $base", 'Publish three demo branches, open PRs, and trigger synchronize')) {
+    return
+}
+
+$worktree = Join-Path ([IO.Path]::GetTempPath()) ("pr-intake-" + [guid]::NewGuid().ToString('N'))
+Invoke-GitCommand @('-C', $root, 'fetch', '--no-tags', '--no-write-fetch-head', $remote, $baseSha) | Out-Host
+Invoke-GitCommand @('-C', $root, 'worktree', 'add', '--detach', $worktree, $baseSha) | Out-Host
+try {
+    $initial = @()
+    $createLeases = @()
+    $followUps = @()
+    $updateLeases = @()
+    foreach ($case in $cases.Keys) {
+        $head = "demo/pr-intake-$case"
+        $ref = "refs/heads/$head"
+        Invoke-GitCommand @('-C', $worktree, 'switch', '--detach', $baseSha) | Out-Host
+        Push-Location (Join-Path $worktree 'pr-auto-merge')
+        try {
+            & python -B -m prototype.demo_case $case
+            if ($LASTEXITCODE -ne 0) { throw "Could not generate $case. Activate the lab's Python environment first." }
+        }
+        finally { Pop-Location }
+        Invoke-GitCommand (@('-C', $worktree, 'add', '--') + $files)
+        Invoke-GitCommand @('-C', $worktree, 'commit', '-m', "Demo: $($cases[$case])") | Out-Host
+        $sha = Invoke-GitCommand @('-C', $worktree, 'rev-parse', 'HEAD')
+        $changed = @(Invoke-GitCommand @('-C', $worktree, 'diff', '--name-only', $baseSha, $sha))
+        if ($changed.Count -ne $files.Count -or ($changed | Where-Object { $_ -cnotin $files })) {
+            throw "Unexpected files changed for $case; no demo branch was pushed."
+        }
+        $initial += "${sha}:$ref"
+        $createLeases += "--force-with-lease=${ref}:"
+
+        Invoke-GitCommand @('-C', $worktree, 'commit', '--allow-empty', '-m', "Demo: trigger synchronize for $case") | Out-Host
+        $nextSha = Invoke-GitCommand @('-C', $worktree, 'rev-parse', 'HEAD')
+        $parent = Invoke-GitCommand @('-C', $worktree, 'rev-parse', "$nextSha^")
+        if ($parent -cne $sha) { throw "The follow-up commit for $case must extend its initial commit." }
+        Invoke-GitCommand @('-C', $worktree, 'diff', '--quiet', $sha, $nextSha)
+        $followUps += "${nextSha}:$ref"
+        $updateLeases += "--force-with-lease=${ref}:$sha"
+    }
+
+    $currentRefs = @(Invoke-GitCommand (@('-C', $root, 'ls-remote', '--heads', $remote) + $refs))
+    if ($currentRefs.Count -ne 1 -or $currentRefs[0] -cne $baseEntry[0]) {
+        throw 'The published demo refs changed during preparation. Inspect them before retrying.'
+    }
+    # The first push can only create refs; the second can only advance our initial commits.
+    $push = @('-C', $worktree, 'push', '--atomic', '--no-follow-tags')
+    Invoke-GitCommand ($push + $createLeases + @($remote) + $initial) | Out-Host
+    foreach ($case in $cases.Keys) {
+        $head = "demo/pr-intake-$case"
+        $url = & gh pr create --repo "github.com/$repo" --base $base --head $head `
+            --title "PR intake demo: $($cases[$case])" `
+            --body 'Synthetic dependency update for the Foundry recommendation-only demo. Do not merge.'
+        if ($LASTEXITCODE -ne 0) { throw "Could not open the PR for $head. The demo branches may already be published." }
+        Write-Host "$($case): $url"
+    }
+    Invoke-GitCommand ($push + $updateLeases + @($remote) + $followUps) | Out-Host
+    Write-Host 'Pushed all three follow-up commits. Request reviews on those final heads.'
+}
+finally {
+    & git -C $root worktree remove --force $worktree
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Could not clean up the temporary worktree at '$worktree'." }
+}
