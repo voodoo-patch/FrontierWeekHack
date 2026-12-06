@@ -1,0 +1,3 @@
+How can I design evaluators for agents that make use of tools (mcp/function tool) running in isolation? Eg. i would like to mock mcp responses to being able to reproduce almost deterministically the results of my evaluations
+
+For repeatable evaluations, run your agent with a fake MCP server or function tools that return fixed, versioned responses. Keep the tool names and schemas the same as production. Use Foundry’s agent evaluators to score the resulting tool calls and answers; add exact checks for required tools and arguments. A Foundry agent-target evaluation invokes the agent, so configure the fake tools in the agent’s test runtime.
