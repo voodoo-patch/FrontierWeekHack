@@ -57,7 +57,7 @@ class DemoSnapshot(WireModel):
     repository: Literal["voodoo-patch/FrontierWeekHack"]
     base_ref: Literal["demo/pr-intake-base"]
     number: Annotated[int, Field(gt=0)]
-    event: Literal["opened", "reopened", "synchronize"]
+    event: Literal["opened", "reopened", "synchronize", "workflow_run"]
     head: SHA
     base: SHA
     merge_base: SHA
@@ -76,6 +76,7 @@ class DemoSnapshot(WireModel):
     changes_requested: bool
     blocking_thread: bool
     reviews_complete: bool
+    review_digest: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] | None = None
 
     @model_validator(mode="after")
     def consistent(self):
