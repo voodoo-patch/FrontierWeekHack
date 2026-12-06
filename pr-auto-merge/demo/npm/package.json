@@ -4,6 +4,6 @@
   "private": true,
   "dependencies": {
     "example-logger": "file:vendor/example-logger-1.2.0",
-    "example-serializer": "file:vendor/example-serializer-1.2.0"
+    "example-serializer": "file:vendor/example-serializer-2.0.0"
   }
 }
