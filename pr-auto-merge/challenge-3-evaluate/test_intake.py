@@ -2,6 +2,7 @@ import asyncio
 import json
 import unittest
 from contextlib import nullcontext
+from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
 from starlette.testclient import TestClient
@@ -10,16 +11,19 @@ from prototype.agents import LocalAgents
 from prototype.demo_case import update
 from prototype.fixtures import load_cases
 from prototype.github_intake import (
-    CHECK_NAMES, COMMENT_MARKER, LOCK, MANIFEST, ROOT, Recommendation, changed_dependency, check_signal,
-    evidence_digest, merge_pr, report_pr, review_signals, snapshot,
+    BOT_ID, BOT_LOGIN, CHECKS_APP_ID, CHECK_NAMES, CI_JOB_NAMES, COMMENT_MARKER, DEMO_REPO_ID, LOCK,
+    MANIFEST, REQUIRED_CHECKS, ROOT, SOURCE_PATH, CiReceipt, PublishedCheck, Recommendation, approve_pr, changed_dependency,
+    check_metadata, evidence_digest, merge_pr, publish_ci, report_pr, resolve_source, snapshot, verify_catalog,
+    verify_required_checks,
 )
 from prototype.hosting import create_host
-from prototype.policy import POLICY_VERSION
+from prototype.policy import LIVE_POLICY_VERSION
 from prototype.snapshot import DEMO_BASE, DEMO_REPO, DemoSnapshot
 from prototype.workflow import assess_snapshot
 
 
 HEAD, BASE, OLD_BASE, PREVIOUS = (digit * 40 for digit in "1234")
+BOT = {"login": BOT_LOGIN, "id": BOT_ID}
 
 
 class MockGitHub:
@@ -35,18 +39,38 @@ class MockGitHub:
         self.original = [json.loads((ROOT / path).read_text(encoding="utf-8")) for path in (MANIFEST, LOCK)]
         self.updated = list(update(load_cases()[case], *self.original))
         self.jobs = [
-            {"id": 5, "run_id": 11, "name": CHECK_NAMES["ci"], "conclusion": "success"},
-            {"id": 6, "run_id": 11, "name": CHECK_NAMES["contract"],
+            {"id": 5, "run_id": 11, "name": CI_JOB_NAMES["ci"], "status": "completed", "conclusion": "success"},
+            {"id": 6, "run_id": 11, "name": CI_JOB_NAMES["contract"], "status": "completed",
              "conclusion": "success" if case == "minor-pass" else "failure"},
         ]
+        self.receipt = CiReceipt(version=1, run_id=11, attempt=1, workflow_sha=OLD_BASE,
+                                 number=7, head_ref=self.pr["head"]["ref"], head=HEAD, base=BASE,
+                                 ci=PublishedCheck(id=15, conclusion="success"),
+                                 contract=PublishedCheck(id=16, conclusion=self.jobs[1]["conclusion"]))
+        self.checks = {
+            getattr(self.receipt, mode).id: {
+                **check_metadata(mode, 11, 1, BASE), "id": getattr(self.receipt, mode).id, "head_sha": HEAD,
+                "status": "completed", "conclusion": getattr(self.receipt, mode).conclusion,
+                "app": {"id": CHECKS_APP_ID},
+            } for mode in CHECK_NAMES
+        }
         self.read_refs = set()
         self.merge_base = BASE
+        self.reviews = []
+        self.run = {
+            "id": 11, "path": SOURCE_PATH, "workflow_id": 25, "run_attempt": 1, "event": "pull_request_target",
+            "status": "completed", "conclusion": "failure", "repository": {"id": DEMO_REPO_ID},
+        }
+        self.trigger = {
+            "action": "completed", "repository": {"full_name": DEMO_REPO, "id": DEMO_REPO_ID},
+            "workflow_run": {"id": 11, "run_attempt": 1, "workflow_id": 25},
+        }
 
     def file(self, path, sha):
         self.read_refs.add(sha)
         return {BASE: self.original, HEAD: self.updated}[sha][(MANIFEST, LOCK).index(path)]
 
-    def repo(self, path):
+    def repo(self, path, *, query=None):
         if path == "pulls/7":
             return self.pr
         if path == f"compare/{BASE}...{HEAD}":
@@ -56,13 +80,20 @@ class MockGitHub:
             ]}
         if path == f"dependency-graph/compare/{BASE}...{HEAD}":
             return []
-        if path == "collaborators/reviewer/permission":
-            return {"permission": "write"}
+        if path == "actions/workflows/pr-intake-demo.yml":
+            return {"id": 25, "path": SOURCE_PATH}
+        if path == "actions/runs/11":
+            return self.run
+        if path == f"commits/{HEAD}/check-runs":
+            rows = [check for check in self.checks.values() if check["name"] == query["check_name"]]
+            return {"total_count": len(rows), "check_runs": rows}
         raise AssertionError(path)
 
-    def list(self, path):
+    def list(self, path, key=None):
+        if path == "actions/runs/11/attempts/1/jobs" and key == "jobs":
+            return self.jobs.copy(), True
         assert path == "pulls/7/reviews"
-        return [{"id": 3, "user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": HEAD}], True
+        return self.reviews.copy(), True
 
     def request(self, path, **_):
         assert path == "/graphql"
@@ -72,9 +103,8 @@ class MockGitHub:
         }}}}
 
     def collect(self):
-        with patch("prototype.github_intake.demo_owners", return_value={"reviewer"}):
-            return snapshot(self, self.event, jobs=self.jobs,
-                            tested_heads={name: f"{HEAD}:{BASE}" for name in CHECK_NAMES})
+        _, signals = resolve_source(self, self.trigger, self.receipt, OLD_BASE)
+        return snapshot(self, self.event, signals=signals)
 
 
 class IntakeTests(unittest.TestCase):
@@ -87,6 +117,8 @@ class IntakeTests(unittest.TestCase):
             with self.subTest(case=case):
                 github = MockGitHub(case)
                 collected = github.collect()
+                self.assertIsNone(collected.approval)
+                self.assertIsNone(collected.code_owner)
                 self.assertEqual(github.read_refs, {BASE, HEAD})
                 self.assertEqual((collected.dependency.before, collected.dependency.after),
                                  (load_cases()[case].before, load_cases()[case].after))
@@ -103,25 +135,83 @@ class IntakeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 changed_dependency(old_package, updated[0], old_lock, updated[1])
 
-    def test_checks_need_exact_name_unique_run_evidence_and_tested_revisions(self):
-        gh = MockGitHub("minor-pass")
-        job = gh.jobs[0]
-        name, tested = CHECK_NAMES["ci"], f"{HEAD}:{BASE}"
-        self.assertEqual(check_signal([job], name, tested, HEAD, BASE).status, "pass")
-        for jobs, bound in [
-            ([job, job], tested), ([{**job, "name": name + " (node)"}], tested),
-            ([job], f"{PREVIOUS}:{BASE}"), ([job], f"{HEAD}:{OLD_BASE}"),
-        ]:
-            self.assertIsNone(check_signal(jobs, name, bound, HEAD, BASE))
+    def test_publication_preserves_real_failures_and_requires_the_exact_tested_revisions(self):
+        gh = MockGitHub("minor-contract-fail")
+        client = Mock()
+        client.repo.side_effect = lambda path, **kwargs: (
+            gh.repo(path) if not kwargs else {"id": 15 if kwargs["data"]["name"] == CHECK_NAMES["ci"] else 16}
+        )
+        outcomes = {"ci": ("success", f"{HEAD}:{BASE}"), "contract": ("failure", f"{HEAD}:{BASE}")}
+        result = publish_ci(client, gh.event, run_id=11, attempt=1, workflow_sha=OLD_BASE, outcomes=outcomes)
+        self.assertEqual(result, gh.receipt)
+        self.assertEqual([(call.kwargs["data"]["head_sha"], call.kwargs["data"]["conclusion"])
+                          for call in client.repo.call_args_list if call.args[0] == "check-runs"],
+                         [(HEAD, "success"), (HEAD, "failure")])
+        client.reset_mock()
+        for failed in (("success", f"{PREVIOUS}:{BASE}"), ("success", f"{HEAD}:{OLD_BASE}"),
+                       ("skipped", f"{HEAD}:{BASE}")):
+            with self.assertRaisesRegex(ValueError, "incomplete or revision-mismatched"):
+                publish_ci(client, gh.event, run_id=11, attempt=1, workflow_sha=OLD_BASE,
+                           outcomes={**outcomes, "contract": failed})
+        self.assertFalse(any(call.args[0] == "check-runs" for call in client.repo.call_args_list))
 
-    def test_approval_is_not_inferred_from_author_or_previous_revision(self):
-        rows = [{"id": 1, "user": {"login": "owner"}, "state": "APPROVED", "commit_id": PREVIOUS}]
-        options = {"author": "contributor", "owners": {"owner"}, "can_approve": lambda user: user == "owner"}
-        self.assertEqual(review_signals(rows, HEAD, **options), (None, None, False))
-        rows[0]["commit_id"] = HEAD
-        self.assertEqual(review_signals(rows, HEAD, **{**options, "author": "owner"}), (None, None, False))
-        rows.append({"id": 2, "user": {"login": "owner"}, "state": "DISMISSED", "commit_id": HEAD})
-        self.assertEqual(review_signals(rows, HEAD, **options), (None, None, False))
+    def test_resolve_requires_a_current_attempt_of_the_exact_source_workflow(self):
+        gh = MockGitHub("minor-contract-fail")
+        context, signals = resolve_source(gh, gh.trigger, gh.receipt, OLD_BASE)
+        self.assertEqual(context["pull_request"]["head"]["sha"], HEAD)
+        self.assertEqual((signals["ci"].status, signals["contract"].status), ("pass", "fail"))
+        for fields in ({"path": ".github/workflows/other.yml"}, {"run_attempt": 2}, {"event": "pull_request"},
+                       {"repository": {"id": 999}}, {"status": "in_progress"}):
+            with self.subTest(fields=fields):
+                gh = MockGitHub("minor-contract-fail")
+                gh.run.update(fields)
+                with self.assertRaises(ValueError):
+                    resolve_source(gh, gh.trigger, gh.receipt, OLD_BASE)
+        gh = MockGitHub("minor-pass")
+        with self.assertRaisesRegex(ValueError, "trusted main revision"):
+            resolve_source(gh, gh.trigger, gh.receipt, BASE)
+        gh.pr["base"] = {**gh.pr["base"], "sha": OLD_BASE}
+        with self.assertRaisesRegex(ValueError, "base changed"):
+            resolve_source(gh, gh.trigger, gh.receipt, OLD_BASE)
+
+    def test_receipt_cannot_substitute_a_different_check_or_override_a_failed_job(self):
+        gh = MockGitHub("minor-contract-fail")
+        for fields in ({"head_sha": PREVIOUS}, {"app": {"id": -1}}, {"external_id": "forged"},
+                       {"conclusion": "success"}):
+            with self.subTest(fields=fields):
+                after = gh.checks[16].copy()
+                gh.checks[16].update(fields)
+                with self.assertRaisesRegex(ValueError, "published contract"):
+                    resolve_source(gh, gh.trigger, gh.receipt, OLD_BASE)
+                gh.checks[16] = after
+        gh.jobs.append(gh.jobs[-1])
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            resolve_source(gh, gh.trigger, gh.receipt, OLD_BASE)
+        gh.jobs.pop()
+        gh.checks[16]["id"] = 17
+        with self.assertRaisesRegex(ValueError, "published contract"):
+            resolve_source(gh, gh.trigger, gh.receipt, OLD_BASE)
+
+    def test_catalog_must_match_trusted_code_and_baseline(self):
+        api = Mock()
+        api.repo.return_value = [
+            {"name": "package.json", "type": "file", "sha": HEAD},
+            {"name": "test.cjs", "type": "file", "sha": BASE},
+            {"name": "vendor", "type": "dir", "sha": PREVIOUS},
+        ]
+        with patch("prototype.github_intake.local_oid", side_effect=[BASE, HEAD, PREVIOUS]):
+            verify_catalog(api, OLD_BASE)
+        with patch("prototype.github_intake.local_oid", side_effect=[BASE, OLD_BASE]):
+            with self.assertRaisesRegex(ValueError, "differ at package.json"):
+                verify_catalog(api, OLD_BASE)
+
+    def test_failed_contract_is_still_given_to_the_risk_reviewer(self):
+        agents = LocalAgents()
+        with patch.object(agents, "assess", wraps=agents.assess) as review:
+            collected = MockGitHub("minor-contract-fail").collect()
+            result = asyncio.run(assess_snapshot(collected.to_snapshot(), agents))
+        self.assertEqual(review.call_args.args[0].live.contract.status, "fail")
+        self.assertEqual((result["policy_outcome"], result["policy_reason"]), ("blocked", "contract_fail"))
 
     def test_new_head_is_rejected(self):
         github = MockGitHub("minor-pass")
@@ -184,81 +274,187 @@ class WritebackTests(unittest.TestCase):
         self.decision = Recommendation(
             assessed_sha=HEAD, assessed_base=BASE, evidence_digest=evidence_digest(self.snap),
             policy_outcome=data["policy_outcome"], policy_reason=data["policy_reason"],
-            policy_version=POLICY_VERSION, contract_check=data["contract_check"],
+            policy_version=LIVE_POLICY_VERSION, contract_check=data["contract_check"],
             trace_id=data["trace_id"], agent_error=None,
         )
         self.client = Mock()
         self.client.repo.side_effect = self.github_api
         self.comments = []
         self.writes = []
-        self.client.list.side_effect = lambda path: (self.comments.copy(), path == "issues/7/comments")
+        self.client.list.side_effect = lambda path: (
+            (self.comments.copy(), True) if path == "issues/7/comments" else github.list(path)
+        )
+        self.state = {"headRefOid": HEAD, "baseRefOid": BASE, "mergeable": "MERGEABLE",
+                      "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}
+        self.required_contexts = {
+            "pageInfo": {"hasNextPage": False},
+            "nodes": [{"context": "Optional lint", "state": "FAILURE", "isRequired": False}],
+        }
+        self.required_checks = {
+            "headRefOid": HEAD, "baseRefOid": BASE, "baseRef": {"refUpdateRule": None},
+            "commits": {"nodes": [{"commit": {"oid": HEAD,
+                                             "statusCheckRollup": {"contexts": self.required_contexts}}}]},
+            "potentialMergeCommit": None,
+        }
+        self.rules = []
+        self.client.request.side_effect = lambda path, *, data: {"data": {"repository": {"pullRequest": (
+            self.required_checks if data["query"] == REQUIRED_CHECKS else self.state
+        )}}}
 
     def github_api(self, path, *, method=None, data=None):
         if path == "pulls/7" and method is None:
             return self.github.pr
+        if path == "rules/branches/demo%2Fpr-intake-base" and method is None:
+            return self.rules
         self.writes.append((path, method, data))
+        if path == "pulls/7/reviews" and method == "POST":
+            review = {"id": 37, "user": BOT, "state": "APPROVED", "commit_id": data["commit_id"]}
+            self.github.reviews.append(review)
+            return review
         if path == "pulls/7/merge" and method == "PUT":
             self.github.pr.update(state="closed", merged=True, merge_commit_sha=PREVIOUS)
             return {"merged": True, "sha": PREVIOUS}
         if path == "issues/7/comments" and method == "POST":
-            self.comments.append({"id": 25, "user": {"login": "github-actions[bot]"}, "body": data["body"]})
+            self.comments.append({"id": 25, "user": BOT, "body": data["body"]})
             return self.comments[-1]
         if path == "issues/comments/25" and method == "PATCH":
             self.comments[-1]["body"] = data["body"]
             return self.comments[-1]
         raise AssertionError((path, method))
 
-    def test_merge_is_opt_in_and_git_hub_checks_the_exact_head(self):
-        for value in (None, "", "false", "TRUE"):
-            refresh = Mock()
-            self.assertIsNone(merge_pr(self.client, self.github.event, self.decision, BASE,
-                                       enabled=value, refresh=refresh))
-            refresh.assert_not_called()
+    def approve(self):
+        return approve_pr(self.client, self.github.event, self.decision, refresh=self.github.collect)
+
+    def test_approval_is_not_flagged_and_is_idempotent_on_the_exact_head(self):
+        self.github.reviews.append({"id": 1, "user": BOT, "state": "APPROVED", "commit_id": PREVIOUS})
+        self.assertEqual(self.approve(), 37)
+        self.assertEqual(self.approve(), 37)
+        self.assertEqual(self.writes, [("pulls/7/reviews", "POST", {"event": "APPROVE", "commit_id": HEAD})])
+        self.github.reviews[-1]["state"] = "DISMISSED"
+        with self.assertRaisesRegex(ValueError, "dismissed"):
+            self.approve()
+        self.assertEqual(len(self.writes), 1)
+
+    def test_additional_required_checks_gate_approval_not_optional_checks(self):
+        self.rules.append({"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "Integration"}],
+        }})
+        with self.assertRaisesRegex(ValueError, "has not reported"):
+            self.approve()
+        self.required_contexts["nodes"].append({"name": "Integration", "status": "IN_PROGRESS",
+                                                 "conclusion": None, "isRequired": True})
+        with self.assertRaisesRegex(ValueError, "not passing"):
+            self.approve()
+        self.assertFalse(self.writes)
+        self.required_contexts["nodes"][-1].update(status="COMPLETED", conclusion="SUCCESS")
+        verify_required_checks(self.client, 7, HEAD, BASE)
+        self.assertEqual(self.approve(), 37)
+
+    def test_approval_rejects_objections_self_approval_and_github_denial(self):
+        self.github.reviews.append({"id": 1, "user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED",
+                                    "commit_id": PREVIOUS})
+        snap = self.github.collect()
+        with self.assertRaisesRegex(ValueError, "changes_requested"):
+            approve_pr(self.client, self.github.event, self.decision.model_copy(
+                update={"evidence_digest": evidence_digest(snap)}), refresh=lambda: snap)
+        self.github.reviews.clear()
+        self.github.pr["user"] = BOT
+        authored = self.github.collect()
+        with self.assertRaisesRegex(ValueError, "own PR"):
+            approve_pr(self.client, self.github.event, self.decision.model_copy(
+                update={"evidence_digest": evidence_digest(authored)}), refresh=lambda: authored)
+        self.github.pr["user"] = {"login": "manual-author"}
+
+        def denied(path, **kwargs):
+            if path.endswith("/reviews"):
+                raise HTTPError(path, 403, "Forbidden", {}, None)
+            return self.github_api(path, **kwargs)
+
+        self.client.repo.side_effect = denied
+        with self.assertRaisesRegex(ValueError, "Actions approval setting"):
+            self.approve()
         self.assertFalse(self.writes)
 
-        merged = merge_pr(self.client, self.github.event, self.decision, BASE,
-                          enabled="true", refresh=self.github.collect)
-        self.assertEqual(merged, PREVIOUS)
-        self.assertEqual(self.writes, [("pulls/7/merge", "PUT", {"sha": HEAD})])
+    def test_merge_is_opt_in_and_git_hub_checks_the_exact_head(self):
+        review_id = self.approve()
+        for value in (None, "", "false", "TRUE"):
+            refresh = Mock()
+            self.assertEqual(merge_pr(self.client, self.github.event, self.decision,
+                                      enabled=value, review_id=review_id, refresh=refresh), (None, None))
+            refresh.assert_not_called()
+        self.assertEqual(len(self.writes), 1)
+
+        merged, waiting = merge_pr(self.client, self.github.event, self.decision, enabled="true",
+                                   review_id=review_id, refresh=self.github.collect)
+        self.assertEqual((merged, waiting), (PREVIOUS, None))
+        self.assertEqual(self.writes[-1], ("pulls/7/merge", "PUT", {"sha": HEAD}))
+
+    @patch("prototype.github_intake.time.sleep")
+    def test_evaluated_git_hub_blockers_never_send_a_merge_request(self, _sleep):
+        review_id = self.approve()
+        for status, review, reason in [
+            ("BLOCKED", "REVIEW_REQUIRED", "review_required"),
+            ("BLOCKED", "APPROVED", "checks_or_rules"),
+            ("BEHIND", "APPROVED", "out_of_date"),
+            ("UNKNOWN", None, "readiness_unknown"),
+        ]:
+            with self.subTest(status=status, review=review):
+                self.state.update(mergeStateStatus=status, reviewDecision=review)
+                self.assertEqual(merge_pr(self.client, self.github.event, self.decision, enabled="true",
+                                          review_id=review_id, refresh=self.github.collect), (None, reason))
+        self.assertEqual(len(self.writes), 1)
 
     def test_ineligible_or_revised_evidence_never_merges(self):
+        review_id = self.approve()
         for override in [
             {"policy_outcome": "blocked"}, {"policy_outcome": "needs human review"},
             {"agent_error": "invalid_assessment"}, {"policy_version": "old"},
         ]:
             with self.subTest(override=override), self.assertRaisesRegex(ValueError, "requires a successful"):
-                merge_pr(self.client, self.github.event, self.decision.model_copy(update=override), BASE,
-                         enabled="true", refresh=self.github.collect)
-        without_owner = self.snap.model_copy(update={"code_owner": None})
+                merge_pr(self.client, self.github.event, self.decision.model_copy(update=override),
+                         enabled="true", review_id=review_id, refresh=self.github.collect)
+        self.github.reviews.insert(0, {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED",
+                                       "commit_id": HEAD})
         with self.assertRaisesRegex(ValueError, "evidence changed"):
-            merge_pr(self.client, self.github.event, self.decision, BASE, enabled="true",
-                     refresh=lambda: without_owner)
-        same_evidence = self.decision.model_copy(update={"evidence_digest": evidence_digest(without_owner)})
-        with self.assertRaisesRegex(ValueError, "code_owner_missing"):
-            merge_pr(self.client, self.github.event, same_evidence, BASE, enabled="true",
-                     refresh=lambda: without_owner)
+            merge_pr(self.client, self.github.event, self.decision, enabled="true", review_id=review_id,
+                     refresh=self.github.collect)
+        self.github.reviews.pop(0)
+        self.github.reviews[-1]["state"] = "DISMISSED"
+        with self.assertRaisesRegex(ValueError, "no longer has"):
+            merge_pr(self.client, self.github.event, self.decision, enabled="true", review_id=review_id,
+                     refresh=self.github.collect)
         self.github.pr["head"] = {**self.github.pr["head"], "sha": PREVIOUS}
         with self.assertRaisesRegex(ValueError, "head changed"):
-            merge_pr(self.client, self.github.event, self.decision, BASE,
-                     enabled="true", refresh=lambda: self.snap)
-        self.assertFalse(self.writes)
+            merge_pr(self.client, self.github.event, self.decision,
+                     enabled="true", review_id=review_id, refresh=lambda: self.snap)
+        self.assertEqual(len(self.writes), 1)
 
     def test_comment_upsert_ignores_user_marker_and_records_verified_merge(self):
+        self.approve()
+        self.writes.clear()
         url = f"https://github.com/{DEMO_REPO}/actions/runs/11/attempts/1"
         user_comment = {"id": 15, "user": {"login": "reviewer"}, "body": COMMENT_MARKER + "\nmanual comment"}
         self.comments.append(user_comment.copy())
         for _ in range(2):
-            report_pr(self.client, self.github.event, self.decision, BASE,
-                      run_url=url, merge_result="skipped", merged_sha=None)
+            report_pr(self.client, self.github.event, self.decision,
+                      run_url=url, review_id=37, merge_result="skipped", merged_sha=None)
         self.assertEqual([method for _, method, _ in self.writes], ["POST"])
         self.assertIn(f"Assessed head: `{HEAD}`", self.comments[-1]["body"])
-        self.assertIn("Auto-merge was not performed", self.comments[-1]["body"])
+        self.assertIn(":white_check_mark: Approved by automation", self.comments[-1]["body"])
+        self.assertIn("Auto-merge is disabled", self.comments[-1]["body"])
         self.assertIn(url, self.comments[-1]["body"])
 
+        report_pr(self.client, self.github.event, self.decision, run_url=url, review_id=37,
+                  merge_result="success", merged_sha=None, waiting="review_required")
+        self.assertIn("code owner or another approver", self.comments[-1]["body"])
+        self.github.reviews[-1]["state"] = "DISMISSED"
+        report_pr(self.client, self.github.event, self.decision, run_url=url, review_id=37,
+                  merge_result="success", merged_sha=None, waiting="review_required")
+        self.assertIn("Approval no longer active", self.comments[-1]["body"])
         self.github.pr.update(state="closed", merged=True, merge_commit_sha=PREVIOUS)
-        report_pr(self.client, self.github.event, self.decision, BASE,
-                  run_url=url, merge_result="success", merged_sha=PREVIOUS)
-        self.assertEqual([method for _, method, _ in self.writes], ["POST", "PATCH"])
+        report_pr(self.client, self.github.event, self.decision,
+                  run_url=url, review_id=37, merge_result="success", merged_sha=PREVIOUS)
+        self.assertEqual([method for _, method, _ in self.writes], ["POST", "PATCH", "PATCH", "PATCH"])
         self.assertEqual(len(self.comments), 2)
         self.assertEqual(self.comments[0], user_comment)
         self.assertIn(f"Merged into `{DEMO_BASE}` as `{PREVIOUS}`", self.comments[-1]["body"])
@@ -268,11 +464,11 @@ class WritebackTests(unittest.TestCase):
             "policy_outcome": "blocked", "policy_reason": "contract_fail", "contract_check": "fail",
         })
         url = f"https://github.com/{DEMO_REPO}/actions/runs/11/attempts/1"
-        report_pr(self.client, self.github.event, decision, BASE, run_url=url,
+        report_pr(self.client, self.github.event, decision, run_url=url, review_id=None,
                   merge_result="skipped", merged_sha=None)
         self.assertIn("Fix the failing `customerId` contract check", self.comments[-1]["body"])
         self.github.pr["base"] = {**self.github.pr["base"], "sha": OLD_BASE}
         with self.assertRaisesRegex(ValueError, "base changed"):
-            report_pr(self.client, self.github.event, decision, BASE, run_url=url,
+            report_pr(self.client, self.github.event, decision, run_url=url, review_id=None,
                       merge_result="skipped", merged_sha=None)
         self.assertEqual([method for _, method, _ in self.writes], ["POST"])

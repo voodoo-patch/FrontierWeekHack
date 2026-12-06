@@ -6,7 +6,7 @@
 
 Dependency upgrades can wait for manual review even after all required checks pass. This workflow helps repository maintainers and code owners tell routine upgrades from changes that need attention. A minor or patch version bump makes a PR a candidate, not a safe change.
 
-The pilot uses synthetic changes. GitHub Actions records the decision in the job summary and maintains one recommendation comment per demo PR. Real merging is off by default and can be opted in only for the isolated demo base. Bundled fixtures use a separate in-memory merge simulation.
+The pilot uses synthetic changes. GitHub Actions records the decision in the job summary and maintains one recommendation comment per demo PR. Eligible live PRs can receive an ordinary Actions bot approval without waiting for a human. Real merging is off by default and can be opted in only for the isolated demo base. Bundled fixtures use a separate in-memory merge simulation.
 
 ## Design and handoff
 
@@ -25,7 +25,7 @@ GitHub PR event or bundled fixture
                  |
        Deterministic policy decision
                  |
-    Actions summary and PR comment / fixture simulation
+   Actions review, comment, optional merge / fixture simulation
 ```
 
 | Agent | Evidence it uses | Distinct responsibility |
@@ -39,11 +39,11 @@ GitHub PR event or bundled fixture
 
 ## Intake, eligibility, and safety
 
-An open PR event identifies the PR and expected head; it doesn't contain the full evidence. Intake compares the merge base to the exact head, not the event's previous head. It records file changes, dependency facts, check names and sources, tested revisions, and review state. It rechecks the head, base, and evidence before presenting an Actions recommendation as current. PR content is input data, not instructions.
+The CI workflow on `main` compares the merge base to the exact PR head and runs the reviewed fixture code once. It publishes CI and contract results on that head. A separate workflow on `main` verifies the source run, both results, and the tested revisions before calling Foundry; it doesn't rerun the checks. The Risk Reviewer sees verified failures as well as passes. The workflow rechecks fresh evidence before acting, and PR content is data, not instructions.
 
-Authorship does not determine eligibility. The pilot requires one verified, allowlisted minor or patch upgrade under the trusted npm demo verifier; the classifier can recognize other ecosystems and change types, but that recognition cannot grant eligibility. Each required CI, contract, and reviewer result must be attributable to the assessed revision. Missing, stale, or ambiguous evidence cannot pass. Drafts, conflicts, protected paths, and blocking reviews remain disqualifiers. A passing contract test means only that the tested behavior did not regress; it does not prove that the entire API is unchanged.
+The pilot requires one verified, allowlisted minor or patch upgrade under the trusted npm demo verifier; recognizing another change type cannot grant eligibility. CI and contract evidence must match the assessed revision. Missing, stale, or ambiguous evidence cannot pass. Drafts, conflicts, protected paths, and blocking reviews remain disqualifiers. The bot cannot approve a PR it authored. A passing contract test means only that the tested behavior did not regress; it does not prove that the entire API is unchanged.
 
-An `eligible` verdict does not by itself cause a merge. Only the GitHub merge job gets a GitHub token with contents write access. When `PR_DEMO_AUTO_MERGE=true`, it rechecks the assessed head, base, checks, and review evidence and asks GitHub to merge that exact head under the repository's rules. The hosted agent and its Azure-authenticated caller have no GitHub write access. The demo's Azure credential binds to the repository's immutable PR subject, not a particular workflow revision, and grants access only to the dedicated hosted agent. GitHub still pins the reusable workflow to a reviewed commit. The fixture simulator separately rechecks the exact assessed SHA and current evidence under a lock before recording a simulated merge.
+An `eligible` verdict permits an ordinary Actions bot approval on the exact head, with no approval flag. Only the merge job has contents write access. When `PR_DEMO_AUTO_MERGE=true`, it rechecks the revisions and evidence and proceeds only if GitHub confirms the PR is ready. The bot does not bypass required checks, code owners, or other reviewers. No GitHub App or signing key is used. The Azure-authenticated job has GitHub read access only; its Azure credential binds to the immutable `main` ref and grants access only to the dedicated hosted agent. Fixture simulation remains separate and rechecks the exact SHA and evidence under a lock.
 
 ## Demo evidence and evaluation
 
@@ -55,7 +55,7 @@ The demo contract decodes JSON and asserts the exact `customerId` field. The vet
 | Minor serializer upgrade, `1.2.0` to `1.3.0` | Fail | `blocked` / `contract_fail` |
 | Major serializer upgrade, `1.2.0` to `2.0.0` | Fail | `blocked` / `version_out_of_scope` |
 
-The three synthetic snapshots ran through the two model-backed prompt agents on `pr-auto-merge-workflow-v2` (version 1) in the existing Foundry project. All returned recommendation-only results. A separate opted-in fixture run confirmed the in-memory simulation. A maintainer also observed a real GitHub Actions run invoke Foundry and return a low-risk, `no_impact_detected` assessment for the minor logger PR. That observation confirms the live integration, not a final policy verdict or merge. Live comment and merge behavior have been exercised against mocked GitHub API responses, not observed in a deployed run.
+The three synthetic snapshots ran through the two model-backed prompt agents on `pr-auto-merge-workflow-v2` (version 1) in the existing Foundry project. All returned recommendation-only results. A separate opted-in fixture run confirmed the in-memory simulation. A maintainer observed an earlier live Actions run invoke Foundry, return a low-risk `no_impact_detected` assessment, and publish a comment asking for review on the minor logger PR. The new automated approval and merge gates were exercised against mocked GitHub responses; the trusted workflow has not yet posted a live approval or merged a PR.
 
 Application Insights showed classification, handoff validation, risk review, and policy spans for all three hosted replays. Only the opted-in fixture had a simulation span.
 
@@ -65,4 +65,4 @@ In direct Foundry prompt-agent probes, the classifier identified the docs, pipel
 
 Start in shadow mode. Compare recommendations with maintainer decisions on the exact revision and investigate unsupported classifications, unsafe recommendations, and unnecessary escalations. Expand eligibility one category at a time only after defining verifiable evidence for that category. Pipeline edits stay out of scope because even a small change can alter credentials or deployment behavior.
 
-Track false eligibility, unnecessary escalations, latency, and time to decision; require passing blocker tests before widening the pilot. To stop live merges, unset `PR_DEMO_AUTO_MERGE` and cancel in-flight runs. If the workflow reports eligibility despite a hard blocker, disable the Actions caller or revoke its hosted-agent invocation grant. The existing Foundry project and model deployment do not need to be removed.
+Track false eligibility, unnecessary escalations, latency, and time to decision; require passing blocker tests before widening the pilot. Verify that GitHub counts the bot's ordinary approval with merging off before enabling it. To stop merging, unset `PR_DEMO_AUTO_MERGE` and cancel in-flight runs. To stop approvals too, disable the trusted workflow. The existing Foundry project and model deployment do not need to be removed.
