@@ -13,3 +13,5 @@ The lab uses only synthetic changes, either as bundled fixtures or in scoped dem
 | [4. Workflow](challenge-4-deploy/README.md) | Run the graph, deploy it to Foundry, and connect the scoped GitHub Actions demo. |
 
 The [submission](submission.md) is a self-contained Markdown document ready to export to PDF.
+
+For the workshop, start with the local prototype before connecting to the hosted workflow.
