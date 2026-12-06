@@ -21,7 +21,7 @@ jobs:
     if: >-
       github.repository == 'voodoo-patch/FrontierWeekHack' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      contains(fromJSON('["demo/pr-intake-minor-pass","demo/pr-intake-minor-contract-fail","demo/pr-intake-minor-compat-risk"]'), github.head_ref)
+      contains(fromJSON('["demo/pr-intake-minor-pass","demo/pr-intake-minor-contract-fail","demo/pr-intake-minor-compat-risk","demo/pr-intake-docs-only"]'), github.head_ref)
     runs-on: ubuntu-latest
     permissions: &read-pr
       contents: read
@@ -50,7 +50,7 @@ jobs:
     if: >-
       github.repository == 'voodoo-patch/FrontierWeekHack' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      contains(fromJSON('["demo/pr-intake-minor-pass","demo/pr-intake-minor-contract-fail","demo/pr-intake-minor-compat-risk"]'), github.head_ref)
+      contains(fromJSON('["demo/pr-intake-minor-pass","demo/pr-intake-minor-contract-fail","demo/pr-intake-minor-compat-risk","demo/pr-intake-docs-only"]'), github.head_ref)
     runs-on: ubuntu-latest
     permissions: *read-pr
     outputs:

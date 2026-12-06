@@ -1,8 +1,12 @@
 import asyncio
+import base64
 import json
+import os
 import unittest
 from contextlib import nullcontext
 from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
@@ -15,7 +19,7 @@ from prototype.fixtures import load_cases
 from prototype.github_intake import (
     BOT_ID, BOT_LOGIN, CHECKS_APP_ID, CHECK_NAMES, CI_JOB_NAMES, COMMENT_MARKER, DEMO_REPO_ID, LOCK,
     MANIFEST, REQUIRED_CHECKS, ROOT, SOURCE_PATH, CiReceipt, PublishedCheck, Recommendation, approve_pr, changed_dependency,
-    check_metadata, evidence_digest, merge_pr, publish_ci, report_pr, resolve_source, snapshot, verify_catalog,
+    check_metadata, evidence_digest, main, merge_pr, publish_ci, report_pr, resolve_source, snapshot, verify_catalog,
     verify_required_checks,
 )
 from prototype.hosting import create_host
@@ -107,6 +111,185 @@ class MockGitHub:
     def collect(self):
         _, signals = resolve_source(self, self.trigger, self.receipt, OLD_BASE)
         return snapshot(self, self.event, signals=signals)
+
+
+class MockMarkdownGitHub(MockGitHub):
+    path = "guides/WORKSHOP.MD"
+
+    def __init__(self):
+        super().__init__("minor-pass")
+        self.pr["head"]["ref"] = "demo/pr-intake-docs-only"
+        self.pr["changed_files"] = 1
+        self.receipt = self.receipt.model_copy(update={"head_ref": self.pr["head"]["ref"], "check_kind": "markdown"})
+        for mode, check in zip(CHECK_NAMES, self.checks.values()):
+            check.update(check_metadata(mode, 11, 1, BASE, "markdown"))
+        self.rows = [{"filename": self.path, "status": "modified"}]
+        self.truncated = False
+        self.blobs = {digit * 40: text for digit, text in [
+            ("a", b"# Workshop\n"), ("b", b"# Workshop\n\nStart with the local prototype.\n"),
+        ]}
+        self.trees = {
+            sha: [{"path": self.path, "type": "blob", "mode": "100644", "sha": blob, "size": len(self.blobs[blob])}]
+            for sha, blob in ((BASE, "a" * 40), (HEAD, "b" * 40))
+        }
+
+    def repo(self, path, *, query=None):
+        if path == f"compare/{BASE}...{HEAD}":
+            return {"merge_base_commit": {"sha": self.merge_base}, "files": self.rows}
+        if path.startswith("git/commits/"):
+            sha = path.rsplit("/", 1)[-1]
+            return {"sha": sha, "tree": {"sha": sha}}
+        if path.startswith("git/trees/"):
+            sha = path.rsplit("/", 1)[-1]
+            return {"sha": sha, "tree": self.trees[sha], "truncated": self.truncated}
+        if path.startswith("git/blobs/"):
+            sha = path.rsplit("/", 1)[-1]
+            raw = self.blobs[sha]
+            return {"sha": sha, "size": len(raw), "encoding": "base64", "content": base64.b64encode(raw).decode()}
+        return super().repo(path, query=query)
+
+
+class MarkdownTests(unittest.TestCase):
+    def test_verified_markdown_uses_actual_diff_and_no_npm_contract(self):
+        for addition in (False, True):
+            with self.subTest(addition=addition):
+                github = MockMarkdownGitHub()
+                if addition:
+                    github.trees[BASE].clear()
+                    github.rows[0]["status"] = "added"
+                collected = github.collect()
+                self.assertEqual(collected.coverage, "verified_docs")
+                self.assertIn("+Start with the local prototype.", collected.files[0].excerpt)
+                with TestClient(create_host(lambda: nullcontext(LocalAgents()))) as client:
+                    response = client.post("/invocations", json={"demo_snapshot": collected.model_dump()})
+                self.assertEqual(response.status_code, 200, response.text)
+                result = response.json()
+                self.assertEqual((result["classification"], result["policy_outcome"], result["contract_check"]),
+                                 ("docs_only", "eligible", "not_applicable"))
+
+    def test_unverified_markdown_cannot_qualify_even_with_reported_passing_checks(self):
+        def rename_to(github, path):
+            github.rows[0]["filename"] = path
+            for tree in github.trees.values():
+                tree[0]["path"] = path
+
+        def binary(github):
+            entry = github.trees[HEAD][0]
+            github.blobs[entry["sha"]] = b"\xff\x00"
+            entry["size"] = 2
+
+        def copy(github):
+            github.rows[0]["status"] = "added"
+            github.trees[HEAD][0].update(github.trees[BASE][0])
+            github.trees[BASE][0]["path"] = "original.md"
+            github.trees[HEAD].append(github.trees[BASE][0].copy())
+
+        cases = {
+            "protected": lambda gh: rename_to(gh, ".GITHUB/guide.md"),
+            "instruction": lambda gh: rename_to(gh, "guides/REVIEW.PROMPT.MD"),
+            "nested instructions": lambda gh: rename_to(gh, "guides/AGENTS.md"),
+            "mixed": lambda gh: gh.rows.append({"filename": "file.js", "status": "modified"}),
+            "renamed": lambda gh: gh.rows[0].update(status="renamed"),
+            "removed": lambda gh: gh.rows[0].update(status="removed"),
+            "copy": copy,
+            "symlink": lambda gh: gh.trees[HEAD][0].update(mode="120000"),
+            "mode change": lambda gh: gh.trees[HEAD][0].update(mode="100755"),
+            "binary": binary,
+            "oversized patch": lambda gh: (
+                gh.blobs.update({gh.trees[HEAD][0]["sha"]: b"a" * 4000}),
+                gh.trees[HEAD][0].update(size=4000),
+            ),
+            "incomplete tree": lambda gh: setattr(gh, "truncated", True),
+            "missing file": lambda gh: gh.trees[HEAD].append(
+                {"path": "unlisted.txt", "type": "blob", "mode": "100644", "sha": HEAD, "size": 10}),
+            "old base": lambda gh: setattr(gh, "merge_base", OLD_BASE),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                github = MockMarkdownGitHub()
+                change(github)
+                github.pr["changed_files"] = len(github.rows)
+                collected = github.collect()
+                self.assertNotEqual(collected.coverage, "verified_docs")
+                self.assertTrue(all(file.excerpt is None for file in collected.files))
+                result = asyncio.run(assess_snapshot(collected.to_snapshot(), LocalAgents()))
+                self.assertNotEqual(result["policy_outcome"], "eligible")
+
+    def test_both_source_jobs_verify_docs_without_running_npm(self):
+        github = MockMarkdownGitHub()
+        with TemporaryDirectory() as folder:
+            event_path = Path(folder) / "event.json"
+            event_path.write_text(json.dumps(github.event), encoding="utf-8")
+            env = {
+                "GITHUB_EVENT_PATH": str(event_path), "GITHUB_EVENT_NAME": "pull_request_target",
+                "GITHUB_WORKFLOW_SHA": OLD_BASE, "GITHUB_WORKFLOW_REF": f"{DEMO_REPO}/{SOURCE_PATH}@refs/heads/main",
+                "GITHUB_RUN_ID": "11", "GITHUB_RUN_ATTEMPT": "1", "GH_TOKEN": "test-only",
+            }
+            with (patch.dict(os.environ, env), patch("prototype.github_intake.GitHub", return_value=github),
+                  patch("prototype.github_intake.local_oid", return_value=OLD_BASE),
+                  patch("prototype.github_intake.verify_catalog") as catalog,
+                  patch("prototype.github_intake.subprocess.run") as node,
+                  patch("prototype.github_intake.write_outputs") as outputs):
+                for mode in ("ci", "contract"):
+                    with patch("sys.argv", ["github_intake", mode]):
+                        self.assertEqual(main(), 0)
+                        outputs.assert_called_with(tested_head=f"{HEAD}:{BASE}:markdown")
+                github.rows[0]["status"] = "removed"
+                with patch("sys.argv", ["github_intake", "contract"]):
+                    self.assertEqual(main(), 1)
+                    outputs.assert_called_with(tested_head=f"{HEAD}:{BASE}:markdown")
+                catalog.assert_not_called()
+                node.assert_not_called()
+
+    def test_markdown_receipt_and_assessment_require_matching_check_type(self):
+        github = MockMarkdownGitHub()
+        client = Mock()
+        client.repo.side_effect = lambda path, **kwargs: (
+            github.repo(path) if not kwargs else {"id": 15 if kwargs["data"]["name"] == CHECK_NAMES["ci"] else 16}
+        )
+        outcomes = {mode: ("success", f"{HEAD}:{BASE}:markdown") for mode in CHECK_NAMES}
+        receipt = publish_ci(client, github.event, run_id=11, attempt=1, workflow_sha=OLD_BASE, outcomes=outcomes)
+        self.assertEqual(receipt, github.receipt)
+        for call in client.repo.call_args_list[1:]:
+            self.assertIn("not applicable and was not run", call.kwargs["data"]["output"]["summary"])
+        with self.assertRaisesRegex(ValueError, "revision-mismatched"):
+            publish_ci(client, github.event, run_id=11, attempt=1, workflow_sha=OLD_BASE,
+                       outcomes={**outcomes, "contract": ("success", f"{HEAD}:{BASE}")})
+        with self.assertRaisesRegex(ValueError, "check type"):
+            resolve_source(github, github.trigger, receipt.model_copy(update={"check_kind": "npm"}), OLD_BASE)
+        github.checks[16].update(check_metadata("contract", 11, 1, BASE))
+        with self.assertRaisesRegex(ValueError, "mismatched external_id"):
+            resolve_source(github, github.trigger, receipt, OLD_BASE)
+        github.checks[16].update(check_metadata("contract", 11, 1, BASE, "markdown"))
+        collected = github.collect().model_dump()
+        collected["contract"]["check_kind"] = "npm"
+        with self.assertRaisesRegex(ValidationError, "check evidence type"):
+            DemoSnapshot.model_validate(collected)
+        npm = MockGitHub("minor-pass").collect().model_dump()
+        npm["contract"]["check_kind"] = "markdown"
+        with self.assertRaisesRegex(ValidationError, "check evidence type"):
+            DemoSnapshot.model_validate(npm)
+
+    def test_verified_markdown_still_requires_passing_checks_and_low_risk(self):
+        github = MockMarkdownGitHub()
+        snap = github.collect().to_snapshot()
+        local = LocalAgents()
+        classifier = local.classify(snap)
+        baseline = local.assess(snap, classifier)
+        for changes, reason in [({"risk": 0.45}, "risk_above_threshold"),
+                                ({"unknowns": ("Unverified instructions",)}, "assessment_uncertain"),
+                                ({"contract": "no_impact_detected"}, "assessment_uncertain")]:
+            with patch.object(local, "assess", return_value=replace(baseline, **changes)):
+                result = asyncio.run(assess_snapshot(snap, local))
+            self.assertEqual(result["policy_reason"], reason)
+        with patch.object(local, "classify", return_value=classifier.model_copy(update={"category": "unknown"})):
+            result = asyncio.run(assess_snapshot(snap, local))
+        self.assertEqual(result["policy_reason"], "invalid_classification")
+        github.receipt = github.receipt.model_copy(update={"contract": PublishedCheck(id=16, conclusion="failure")})
+        github.jobs[-1]["conclusion"] = github.checks[16]["conclusion"] = "failure"
+        with patch.object(local, "assess", return_value=baseline):
+            result = asyncio.run(assess_snapshot(github.collect().to_snapshot(), local))
+        self.assertEqual(result["policy_reason"], "contract_fail")
 
 
 class IntakeTests(unittest.TestCase):
@@ -307,13 +490,16 @@ class IntakeTests(unittest.TestCase):
 
 class WritebackTests(unittest.TestCase):
     def setUp(self):
-        github = self.github = MockGitHub("minor-pass")
+        self.configure(MockGitHub("minor-pass"))
+
+    def configure(self, github):
+        self.github = github
         self.snap = github.collect()
         data = asyncio.run(assess_snapshot(self.snap.to_snapshot(), LocalAgents()))
         self.decision = Recommendation(
             assessed_sha=HEAD, assessed_base=BASE, evidence_digest=evidence_digest(self.snap),
             policy_outcome=data["policy_outcome"], policy_reason=data["policy_reason"],
-            policy_version=LIVE_POLICY_VERSION, contract_check=data["contract_check"],
+            policy_version=LIVE_POLICY_VERSION, contract_check=data["contract_check"], check_kind=self.snap.check_kind,
             trace_id=data["trace_id"], agent_error=None,
         )
         self.client = Mock()
@@ -363,6 +549,28 @@ class WritebackTests(unittest.TestCase):
 
     def approve(self):
         return approve_pr(self.client, self.github.event, self.decision, refresh=self.github.collect)
+
+    @patch("prototype.github_intake.time.sleep")
+    def test_docs_approval_is_revision_bound_and_does_not_imply_merge_readiness(self, _sleep):
+        self.configure(MockMarkdownGitHub())
+        for update in ({"check_kind": "npm", "contract_check": "pass"}, {"evidence_digest": "0" * 64}):
+            with self.assertRaises(ValueError):
+                approve_pr(self.client, self.github.event, self.decision.model_copy(update=update),
+                           refresh=self.github.collect)
+        self.assertFalse(self.writes)
+        review_id = self.approve()
+        self.assertEqual(self.writes, [("pulls/7/reviews", "POST", {"event": "APPROVE", "commit_id": HEAD})])
+        self.assertEqual(merge_pr(self.client, self.github.event, self.decision, enabled="false",
+                                  review_id=review_id, refresh=self.github.collect), (None, None))
+        self.state.update(mergeStateStatus="BLOCKED", reviewDecision="REVIEW_REQUIRED")
+        self.assertEqual(merge_pr(self.client, self.github.event, self.decision, enabled="true",
+                                  review_id=review_id, refresh=self.github.collect), (None, "review_required"))
+        self.assertEqual(len(self.writes), 1)
+        report_pr(self.client, self.github.event, self.decision, review_id=review_id, merge_result="skipped",
+                  merged_sha=None, run_url=f"https://github.com/{DEMO_REPO}/actions/runs/11/attempts/1")
+        body = self.comments[-1]["body"]
+        self.assertIn("not applicable and was not run", body)
+        self.assertIn("eligible for merge; GitHub readiness was not verified", body)
 
     def test_approval_is_not_flagged_and_is_idempotent_on_the_exact_head(self):
         self.github.reviews.append({"id": 1, "user": BOT, "state": "APPROVED", "commit_id": PREVIOUS})

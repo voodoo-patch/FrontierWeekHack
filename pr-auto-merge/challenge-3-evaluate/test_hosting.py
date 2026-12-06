@@ -9,7 +9,9 @@ from starlette.testclient import TestClient
 
 from prototype.agents import FoundryAgents, LocalAgents
 from prototype.deploy_hosted import deploy, source_package
+from prototype.fixtures import live_smoke_snapshot
 from prototype.hosting import create_host
+from prototype.policy import LIVE_POLICY_VERSION
 
 
 class HostedWorkflowTests(unittest.TestCase):
@@ -45,6 +47,21 @@ class HostedWorkflowTests(unittest.TestCase):
                 response = self.client.post("/invocations", json=payload)
                 self.assertEqual(response.status_code, 400, response.text)
         self.assertEqual(self.client.post("/invocations", content="{").status_code, 400)
+
+    def test_live_smoke_examples_cannot_simulate_merging(self):
+        for markdown, classification, contract in [
+            (False, "dependency_update", "pass"), (True, "docs_only", "not_applicable"),
+        ]:
+            with self.subTest(markdown=markdown):
+                payload = live_smoke_snapshot(markdown=markdown).model_dump()
+                result = self.invoke(demo_snapshot=payload)
+                self.assertEqual(
+                    (result["policy_version"], result["assessed_sha"], result["classification"],
+                     result["outcome"], result["contract_check"]),
+                    (LIVE_POLICY_VERSION, payload["head"], classification, "eligible", contract),
+                )
+                self.assertIs(result["recommendation_only"], True)
+                self.assertNotIn("simulation_only", result)
 
     def test_runtime_uses_agent_endpoint_without_registering_or_creating_conversation(self):
         project = MagicMock()

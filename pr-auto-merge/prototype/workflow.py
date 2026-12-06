@@ -144,7 +144,7 @@ async def assess_snapshot(
             options = {"allowed_paths": DEMO_PATHS} if live else {}
             policy = check_policy(pr, assessment, pr.sha, scope_reason=classified.snapshot.scope_reason,
                                   evidence_gap=classified.snapshot.evidence_gap,
-                                  require_reviews=live is None, **options)
+                                  require_reviews=live is None, docs_only=classified.snapshot.docs_only, **options)
             if policy.reason == "assessment_invalid" and error is not None:
                 policy = Decision("needs human review", error)
             if policy.outcome == "eligible" and classification and classification.unknowns:
@@ -163,7 +163,9 @@ async def assess_snapshot(
                     )
 
         next_steps = {
-            "contract_fail": "Fix the failing customerId serialization check before retrying.",
+            "contract_fail": ("Fix the failing Markdown scope check; the npm contract was not run."
+                              if live and live.check_kind == "markdown"
+                              else "Fix the failing customerId serialization check before retrying."),
             "revision_changed": "Reassess the current head.",
             "recommendation_only": "Use the recommendation for manual review; simulation is disabled.",
         }
@@ -180,7 +182,9 @@ async def assess_snapshot(
         result: WorkflowResult = {
             "pr_id": summary.pr_id, "assessed_sha": summary.assessed_sha, "outcome": summary.outcome,
             "reason": summary.reason, "next_step": summary.next_step, "trace_id": trace.id,
-            "policy_version": policy_version, "contract_check": statuses["contract"],
+            "policy_version": policy_version,
+            "contract_check": ("not_applicable" if classified.snapshot.docs_only and statuses["contract"] == "pass"
+                               else statuses["contract"]),
             "recommendation": "recommend_merge" if policy.outcome == "eligible" else "human_review",
             "agent_error": error, "policy_outcome": policy.outcome, "policy_reason": policy.reason,
             "classification": classification.category if classification else None,
@@ -195,7 +199,7 @@ async def assess_snapshot(
     )
     pr = snapshot.pr
     policy_version = LIVE_POLICY_VERSION if snapshot.live else POLICY_VERSION
-    statuses = evidence_statuses(pr)
+    statuses = evidence_statuses(pr, docs_only=snapshot.live is not None and snapshot.live.check_kind == "markdown")
     with trace.span(
         "pr.workflow", pr_id=pr.id, assessed_sha=pr.sha, policy_version=policy_version,
         max_risk=MAX_RISK, min_confidence=MIN_CONFIDENCE, simulate_merge=simulate_merge, sdk_retries=0,

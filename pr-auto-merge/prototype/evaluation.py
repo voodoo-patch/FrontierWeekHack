@@ -2,7 +2,7 @@ import argparse
 import json
 
 from .agents import LocalAgents, reviewer_input
-from .fixtures import load_cases
+from .fixtures import live_smoke_snapshot, load_cases
 from .snapshot import PrSnapshot
 
 
@@ -36,7 +36,11 @@ def rows(role):
                 wrong = handoff.model_copy(update={"category": "docs_only", "subtype": None})
                 yield row(f"{name}-wrong-handoff", reviewer_input(snapshot, wrong),
                           {**assessment, "must_flag_disagreement": True})
+    docs_snapshot = live_smoke_snapshot(markdown=True).to_snapshot()
     if role == "change-classifier":
+        yield row("verified-markdown", docs_snapshot.classifier_input(), {
+            "sha": docs_snapshot.pr.sha, "category": "docs_only", "subtype": None,
+        })
         sha = fixtures["minor-pass"].sha
         docs = ("docs/README.md", "+ Explain how to configure the local preview.")
         pipeline = (".github/workflows/ci.yml", "-timeout-minutes: 5\n+timeout-minutes: 10")
@@ -48,6 +52,11 @@ def rows(role):
                      "excerpt": excerpt, "incomplete": False} for index, (path, excerpt) in enumerate(edits, 1)
                 ],
             }, {"sha": sha, "category": expected, "subtype": None})
+    else:
+        yield row("verified-markdown", reviewer_input(docs_snapshot, local.classify(docs_snapshot)), {
+            "sha": docs_snapshot.pr.sha, "category": "other", "contract": "not_applicable",
+            "low_risk_expected": True,
+        })
 
 
 def main():

@@ -9,6 +9,8 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from .agents import ROLES, foundry_agents
+from .fixtures import live_smoke_snapshot
+from .policy import LIVE_POLICY_VERSION
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,6 +126,8 @@ def smoke(endpoint: str) -> None:
         ({"case": "minor-contract-fail", "simulate_merge": True}, ("blocked", "contract_fail")),
         ({"case": "minor-compat-risk", "simulate_merge": True}, ("needs human review", "assessment_uncertain")),
         ({"case": "minor-pass"}, ("needs human review", "recommendation_only")),
+        *[({"demo_snapshot": live_smoke_snapshot(markdown=markdown).model_dump()}, ("eligible", "policy_passed"))
+          for markdown in (False, True)],
     ]
     with DefaultAzureCredential() as credential:
         for payload, expected in examples:
@@ -139,11 +143,19 @@ def smoke(endpoint: str) -> None:
                 with exc:
                     diagnostic = exc.read(2048).decode(errors="replace")
                 raise RuntimeError(f"Hosted invocation returned HTTP {exc.code}: {diagnostic}") from None
+            live = payload.get("demo_snapshot")
+            mode = "recommendation_only" if live else "simulation_only"
             if ((result.get("outcome"), result.get("reason")) != expected
-                    or result.get("simulation_only") is not True or result.get("agent_error")):
+                    or result.get(mode) is not True or result.get("agent_error")):
                 raise RuntimeError(f"Unexpected result for {payload}: {result}")
-            if payload["case"] == "minor-compat-risk" and result.get("contract_check") != "pass":
+            if payload.get("case") == "minor-compat-risk" and result.get("contract_check") != "pass":
                 raise RuntimeError("The compatibility-risk fixture did not report a passing contract")
+            if live:
+                expected_contract, category = (("not_applicable", "docs_only") if live["check_kind"] == "markdown"
+                                               else ("pass", "dependency_update"))
+                if (result.get("policy_version"), result.get("assessed_sha"), result.get("classification"),
+                        result.get("contract_check")) != (LIVE_POLICY_VERSION, live["head"], category, expected_contract):
+                    raise RuntimeError(f"Live-shaped smoke request returned mismatched evidence: {result}")
             print(json.dumps(result), flush=True)
 
 

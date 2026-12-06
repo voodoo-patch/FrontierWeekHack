@@ -67,7 +67,7 @@ Role assignments can take time to propagate. The hosted code uses agent-scoped R
 python -m prototype.deploy_hosted --smoke
 ```
 
-The smoke command calls the authenticated Invocations endpoint with the routine, contract-breaking, and compatibility-risk minor fixtures, plus a recommendation-only request. The compatibility-risk fixture must return `needs human review / assessment_uncertain` with its contract passing. Use the `trace_id` to inspect [Application Insights](../challenge-2-monitor/README.md) when configured. If model rate limits temporarily reject requests, allow the limit window to reset before running the smoke command again.
+The smoke command calls the authenticated Invocations endpoint with bundled dependency fixtures and live-shaped npm and Markdown snapshots. The compatibility-risk fixture must return `needs human review / assessment_uncertain` with its contract passing. The Markdown snapshot must be `docs_only` and `eligible`, with `contract_check: not_applicable`. Use the `trace_id` to inspect [Application Insights](../challenge-2-monitor/README.md) when configured. If model rate limits temporarily reject requests, allow the limit window to reset before running the smoke command again.
 
 ## Run the GitHub Actions demo
 
@@ -81,9 +81,21 @@ The smoke command calls the authenticated Invocations endpoint with the routine,
 .\pr-auto-merge\challenge-4-deploy\create-demo-prs.ps1 -WhatIf
 ```
 
-Remove `-WhatIf` to publish. The `pull_request_target.branches` filter matches the **target branch**, not the three head branches (`demo/pr-intake-minor-pass`, `demo/pr-intake-minor-contract-fail`, and `demo/pr-intake-minor-compat-risk`). All three PRs run against the same isolated base. CI runs are grouped by PR number, so different PRs don't cancel each other.
+Remove `-WhatIf` to publish. The `pull_request_target.branches` filter matches the **target branch**; each scenario has its own allowlisted head and runs against the same isolated base. CI runs are grouped by PR number, so different PRs don't cancel each other.
 
-The CI workflow runs the vetted harness once from `main`, never executing PR code. A separate publishing job posts its two results on the exact PR head and writes a small results record. The approval workflow verifies the source run, attempt, published checks, and current PR head/base before passing those results to Foundry. Verified failures still reach the Risk Reviewer for explanation, but block approval and merge. Neither a PR-supplied artifact nor a green check name alone is accepted as evidence. If `main` changes between the two workflows, trigger a fresh CI run so both use the same workflow revision.
+The CI workflow runs the vetted npm harness from `main` for dependency changes, never executing PR code. A separate publishing job posts both results on the exact PR head and writes a small receipt. The approval workflow verifies the source run, attempt, check type, published checks, and current PR head/base before passing those results to Foundry. Verified failures still reach the Risk Reviewer for explanation, but block approval and merge. Neither a PR-supplied artifact nor a green check name alone is accepted as evidence. If `main` changes between the two workflows, trigger a fresh CI run so both use the same workflow revision.
+
+### Add the Markdown-only demo
+
+With the matching Foundry version and `main` workflow published, leave auto-merge off and create just the docs PR:
+
+```powershell
+.\pr-auto-merge\challenge-4-deploy\create-demo-prs.ps1 -Case docs-only -WhatIf
+```
+
+Remove `-WhatIf` to create `demo/pr-intake-docs-only`. It makes one prose edit to `pr-auto-merge/README.md` on the existing demo base and triggers on `opened`. It does not update the base or the other demo PRs.
+
+Both existing check names verify the Markdown scope. The jobs compare the exact Git trees and inspect bounded UTF-8 Markdown additions or edits; they do not check out, render, or execute PR files. Protected paths, tool instructions, renames, deletions, copies, mode changes, and incomplete evidence do not qualify. The passing contract context means **the npm contract was not applicable and was not run**. A low-risk recommendation should produce one bot approval on the exact head and the merge job should be skipped. The recommendation shows policy eligibility, not proof that GitHub would allow a merge.
 
 After publishing a workflow fix to `main`, trigger a fresh CI run by reopening the demo PR. Rerunning an old approval run uses its original workflow revision.
 
@@ -115,6 +127,6 @@ For an existing demo, setup adds `trusted-pr-intake-main` alongside the legacy `
 
 The login action exchanges GitHub's OIDC token for an Azure CLI session. `AzureCliCredential` uses that session to obtain a Foundry token; the assessment job's `GH_TOKEN` can only read GitHub. If `azure/login` reports no matching federated identity, check the issuer, audience, and subject. If the hosted invocation returns HTTP 403, check the agent-scoped role and allow time for it to propagate.
 
-When upgrading an existing demo, pause the approval workflow and cancel in-flight approval runs before changing prompt selectors. Keep auto-merge off. Smoke-test the updated host, then publish the matching GitHub code and demo base before resuming the workflow and syncing the PR heads. A mixed rollout fails closed on the live policy version.
+When upgrading an existing demo, pause the approval workflow and cancel in-flight approval runs before changing prompt selectors. Keep auto-merge off. Smoke-test the updated host, then publish the matching GitHub code before resuming the workflow. Update and resync the demo base and affected heads only if the npm harness or baseline changed. A mixed rollout fails closed on the live policy version.
 
 To disable the demo, disable its caller workflow or remove its federated credential and agent-scoped grant. To roll back a subsequent hosted change, [route only the dedicated endpoint](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-agent) to a known-good version and restore its prompt selectors if needed. Remove only the new demo resources when no longer used; leave the earlier hosted workflow, shared project, and model intact.

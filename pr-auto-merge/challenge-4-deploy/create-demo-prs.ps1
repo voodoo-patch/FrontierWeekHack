@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [ValidateSet('all', 'minor-compat-risk')]
+    [ValidateSet('all', 'minor-compat-risk', 'docs-only')]
     [string] $Case = 'all'
 )
 
@@ -16,9 +16,10 @@ $cases = [ordered]@{
     'minor-compat-risk' = 'Minor serializer upgrade (optional-field compatibility risk)'
 }
 if (-not $createAll) {
-    $cases = [ordered]@{ $Case = $cases[$Case] }
+    $title = if ($Case -eq 'docs-only') { 'Markdown-only workshop guidance' } else { $cases[$Case] }
+    $cases = [ordered]@{ $Case = $title }
 }
-$files = @(
+$dependencyFiles = @(
     'pr-auto-merge/demo/npm/package-lock.json',
     'pr-auto-merge/demo/npm/package.json'
 )
@@ -72,7 +73,7 @@ if ($LASTEXITCODE -ne 0 -or $canPush -ne 'true') {
 }
 
 $operation = if ($createAll) { 'Publish three demo branches, open PRs, and trigger synchronize' }
-    else { 'Publish the compatibility-risk branch and open its PR' }
+    else { "Publish the $Case branch and open its PR" }
 if (-not $PSCmdlet.ShouldProcess("$repo -> $base", $operation)) {
     return
 }
@@ -88,10 +89,11 @@ try {
     foreach ($scenario in $cases.Keys) {
         $head = "demo/pr-intake-$scenario"
         $ref = "refs/heads/$head"
+        $files = if ($scenario -eq 'docs-only') { @('pr-auto-merge/README.md') } else { $dependencyFiles }
         Invoke-GitCommand @('-C', $worktree, 'switch', '--detach', $baseSha) | Out-Host
-        Push-Location (Join-Path $worktree 'pr-auto-merge')
+        Push-Location (Join-Path $root 'pr-auto-merge')
         try {
-            & python -B -m prototype.demo_case $scenario
+            & python -B -m prototype.demo_case $scenario --files-root $worktree
             if ($LASTEXITCODE -ne 0) { throw "Could not generate $scenario. Activate the lab's Python environment first." }
         }
         finally { Pop-Location }
@@ -125,9 +127,12 @@ try {
     Invoke-GitCommand ($push + $createLeases + @($remote) + $initial) | Out-Host
     foreach ($scenario in $cases.Keys) {
         $head = "demo/pr-intake-$scenario"
+        $body = if ($scenario -eq 'docs-only') {
+            'A Markdown-only workshop note for the Foundry approval demo. Do not merge.'
+        } else { 'Synthetic dependency update for the Foundry recommendation-only demo. Do not merge.' }
         $url = & gh pr create --repo "github.com/$repo" --base $base --head $head `
             --title "PR intake demo: $($cases[$scenario])" `
-            --body 'Synthetic dependency update for the Foundry recommendation-only demo. Do not merge.'
+            --body $body
         if ($LASTEXITCODE -ne 0) { throw "Could not open the PR for $head. The demo branches may already be published." }
         Write-Host "${scenario}: $url"
     }

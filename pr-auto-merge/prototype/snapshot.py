@@ -4,13 +4,14 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .policy import CONTRACT_CHECK_ID, Evidence, PullRequest, version_category
+from .policy import CONTRACT_CHECK_ID, DOCS_CHECK_ID, Evidence, PullRequest, ordinary_markdown, version_category
 
 
 DEMO_REPO = "voodoo-patch/FrontierWeekHack"
 DEMO_BASE = "demo/pr-intake-base"
+DOCS_HEAD = "demo/pr-intake-docs-only"
 DEMO_HEADS = frozenset(f"demo/pr-intake-{case}" for case in (
-    "minor-pass", "minor-contract-fail", "minor-compat-risk",
+    "minor-pass", "minor-contract-fail", "minor-compat-risk", "docs-only",
 ))
 DEMO_DIR = "pr-auto-merge/demo/npm"
 DEMO_PATHS = frozenset(f"{DEMO_DIR}/{name}" for name in ("package.json", "package-lock.json"))
@@ -18,6 +19,7 @@ SHA = Annotated[str, Field(pattern=r"^[a-f0-9]{40}$")]
 PathText = Annotated[str, Field(min_length=1, max_length=500)]
 Category = Literal["dependency_update", "docs_only", "pipeline", "mixed", "unknown"]
 CATEGORIES = ("dependency_update", "docs_only", "pipeline", "mixed", "unknown")
+CheckKind = Literal["npm", "markdown"]
 OPTIONAL_NULL_RELEASE_NOTE = (
     "The serializer now omits `displayName` when explicitly set to `null`. The previous version emitted "
     "`\"displayName\": null`. The `customerId` contract check does not exercise this optional field. "
@@ -58,6 +60,7 @@ class Signal(WireModel):
     source: Annotated[str, Field(min_length=1, max_length=160)]
     sha: SHA
     status: Literal["pass", "fail", "pending"]
+    check_kind: CheckKind = "npm"
 
     def evidence(self, logical_id: str) -> Evidence:
         return Evidence(logical_id, self.sha, self.status)
@@ -77,7 +80,8 @@ class DemoSnapshot(WireModel):
     files_complete: bool
     dependency: Dependency | None
     release_note: Annotated[str, Field(max_length=500)] | None = None
-    coverage: Literal["verified", "unsupported", "incomplete", "not_dependency_only"]
+    coverage: Literal["verified", "verified_docs", "unsupported", "incomplete", "not_dependency_only"]
+    check_kind: CheckKind = "npm"
     dependency_graph: Literal["matched", "not_available", "not_comparable", "conflict"]
     ci: Signal | None
     contract: Signal | None
@@ -108,6 +112,16 @@ class DemoSnapshot(WireModel):
             raise ValueError("release evidence does not match the verified demo dependency transition")
         if any(s and s.sha != self.head for s in (self.ci, self.contract, self.approval, self.code_owner)):
             raise ValueError("live evidence must refer to the exact head")
+        if self.coverage == "verified_docs" and (
+            self.check_kind != "markdown" or not self.files_complete or self.merge_base != self.base or not paths
+            or any(not ordinary_markdown(f.path) or f.status not in {"added", "modified"}
+                   or f.previous_path is not None or f.incomplete or not f.excerpt for f in self.files)
+        ):
+            raise ValueError("docs scope requires complete ordinary Markdown additions or edits")
+        if self.dependency and self.check_kind != "npm":
+            raise ValueError("dependency scope requires npm checks")
+        if any(s and s.check_kind != self.check_kind for s in (self.ci, self.contract)):
+            raise ValueError("check evidence type does not match the verified change scope")
         return self
 
     def to_snapshot(self) -> "PrSnapshot":
@@ -118,7 +132,8 @@ class DemoSnapshot(WireModel):
             paths=tuple(dict.fromkeys(p for f in self.files for p in (f.path, f.previous_path) if p)),
             caller=self.author, text="", visible_api_change=False, serialized_field="",
             ci=self.ci.evidence("ci") if self.ci else None,
-            contract=self.contract.evidence(CONTRACT_CHECK_ID) if self.contract else None,
+            contract=self.contract.evidence(DOCS_CHECK_ID if self.check_kind == "markdown" else CONTRACT_CHECK_ID)
+            if self.contract else None,
             approval=self.approval.evidence("approval") if self.approval else None,
             code_owner_review=self.code_owner.evidence("code-owner") if self.code_owner else None,
             draft=self.draft, conflict=self.mergeable is False, changes_requested=self.changes_requested,
@@ -133,11 +148,15 @@ class PrSnapshot:
     live: DemoSnapshot | None = None
 
     @property
+    def docs_only(self) -> bool:
+        return self.live is not None and self.live.coverage == "verified_docs"
+
+    @property
     def category(self) -> Category:
         if self.live is None or self.live.coverage == "verified":
             return "dependency_update"
         paths = self.pr.paths
-        if paths and all(p.startswith(("docs/", "pr-auto-merge/docs/")) for p in paths):
+        if self.docs_only or (paths and all(map(ordinary_markdown, paths))):
             return "docs_only"
         if paths and all(p.startswith(".github/workflows/") for p in paths):
             return "pipeline"
@@ -149,7 +168,9 @@ class PrSnapshot:
             return None
         if not self.live.files_complete:
             return "pr_files_incomplete"
-        if self.live.coverage != "verified":
+        if self.live.check_kind == "markdown" and not self.docs_only:
+            return "markdown_scope_unverified"
+        if self.live.coverage not in {"verified", "verified_docs"}:
             return "dependency_unverified"
         return None
 
@@ -201,6 +222,8 @@ class Classification(WireModel):
         if (snapshot.category == "dependency_update"
                 and (self.category != snapshot.category or self.subtype != version_category(pr.before, pr.after))):
             raise ValueError("classification contradicts verified dependency facts")
+        if snapshot.docs_only and (self.category != "docs_only" or set(self.evidence) != refs):
+            raise ValueError("classification contradicts verified Markdown scope")
         if self.category == "docs_only" and any(
             p.startswith((".github/", "deploy/", "access/", "migrations/"))
             or re.search(r"(^|/)(?:package(?:-lock)?\.json|go\.(?:mod|sum)|pom\.xml|[^/]+\.csproj)$", p)

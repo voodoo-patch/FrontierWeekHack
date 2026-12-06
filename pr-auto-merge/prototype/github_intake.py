@@ -5,7 +5,10 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
+from difflib import unified_diff
+from io import StringIO
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.error import HTTPError
@@ -14,9 +17,9 @@ from urllib.request import Request, urlopen
 
 from pydantic import Field
 
-from .policy import ALLOWED_DEPENDENCIES, LIVE_POLICY_VERSION, SEMVER, check_merge_evidence
+from .policy import ALLOWED_DEPENDENCIES, LIVE_POLICY_VERSION, SEMVER, check_merge_evidence, ordinary_markdown
 from .snapshot import (
-    DEMO_BASE, DEMO_DIR, DEMO_HEADS, DEMO_PATHS, DEMO_REPO, SHA, ChangedFile,
+    DEMO_BASE, DEMO_DIR, DEMO_HEADS, DEMO_PATHS, DEMO_REPO, DOCS_HEAD, SHA, ChangedFile, CheckKind,
     DemoSnapshot, Dependency, Signal, WireModel, demo_release_note,
 )
 
@@ -27,6 +30,10 @@ LOCK = f"{DEMO_DIR}/package-lock.json"
 CHECK_NAMES = {"ci": "Trusted demo CI", "contract": "Trusted demo contract"}
 CI_JOB_NAMES = {"ci": "Run demo CI", "contract": "Run demo contract"}
 CI_MODES = ("ci", "contract")
+DOCS_CHECK_SUMMARY = "Verified Markdown-only changes; the npm runtime contract is not applicable and was not run."
+MAX_MARKDOWN_BYTES = 60_000
+MAX_MARKDOWN_PATCH = 4_000
+MAX_CHANGED_FILES = 40
 SOURCE_WORKFLOW = "pr-intake-demo.yml"
 SOURCE_PATH = f".github/workflows/{SOURCE_WORKFLOW}"
 DEMO_REPO_ID = 1478003248
@@ -195,6 +202,7 @@ class CiReceipt(WireModel):
     base: SHA
     ci: PublishedCheck
     contract: PublishedCheck
+    check_kind: CheckKind = "npm"
 
     def pr_context(self):
         repository = {"full_name": DEMO_REPO}
@@ -205,10 +213,19 @@ class CiReceipt(WireModel):
         }}
 
 
-def check_metadata(mode, run_id, attempt, base):
+def check_kind(head_ref: str) -> CheckKind:
+    return "markdown" if head_ref == DOCS_HEAD else "npm"
+
+
+def tested_revision(head, base, kind: CheckKind):
+    return f"{head}:{base}:markdown" if kind == "markdown" else f"{head}:{base}"
+
+
+def check_metadata(mode, run_id, attempt, base, kind: CheckKind = "npm"):
+    suffix = ":markdown" if kind == "markdown" else ""
     return {
         "name": CHECK_NAMES[mode],
-        "external_id": f"frontierweek:{run_id}:{attempt}:{base}:{mode}",
+        "external_id": f"frontierweek:{run_id}:{attempt}:{base}:{mode}{suffix}",
     }
 
 
@@ -216,22 +233,30 @@ def publish_ci(github, event, *, run_id, attempt, workflow_sha, outcomes):
     expected = event_pr(event)
     pr = current_pr(github, expected)
     head, base = exact_sha(pr["head"]["sha"]), exact_sha(pr["base"]["sha"])
+    kind = check_kind(pr["head"]["ref"])
     if base != expected["base"]["sha"]:
         raise ValueError("PR base changed before publishing the demo checks")
-    if any(conclusion not in {"success", "failure"} or tested != f"{head}:{base}"
+    if set(outcomes) != set(CI_MODES) or any(
+           conclusion not in {"success", "failure"} or tested != tested_revision(head, base, kind)
            for conclusion, tested in outcomes.values()):
         raise ValueError("Cannot publish incomplete or revision-mismatched CI results")
     checks = {}
     for mode in CI_MODES:
         conclusion, _ = outcomes[mode]
-        response = github.repo("check-runs", method="POST", data={
-            **check_metadata(mode, run_id, attempt, base), "head_sha": head,
+        data = {
+            **check_metadata(mode, run_id, attempt, base, kind), "head_sha": head,
             "details_url": f"https://github.com/{DEMO_REPO}/actions/runs/{run_id}/attempts/{attempt}",
             "status": "completed", "conclusion": conclusion,
-        })
+        }
+        if kind == "markdown":
+            data["output"] = {"title": "Markdown-only scope", "summary": (
+                DOCS_CHECK_SUMMARY if conclusion == "success" else "Markdown-only scope verification failed."
+            )}
+        response = github.repo("check-runs", method="POST", data=data)
         checks[mode] = PublishedCheck(id=response["id"], conclusion=conclusion)
     return CiReceipt(version=1, run_id=run_id, attempt=attempt, workflow_sha=workflow_sha,
-                     number=pr["number"], head_ref=pr["head"]["ref"], head=head, base=base, **checks)
+                     number=pr["number"], head_ref=pr["head"]["ref"], head=head, base=base,
+                     check_kind=kind, **checks)
 
 
 def resolve_source(github, event, receipt, trusted_sha):
@@ -239,6 +264,8 @@ def resolve_source(github, event, receipt, trusted_sha):
     if (receipt.run_id, receipt.attempt, receipt.workflow_sha) != (run_id, attempt, trusted_sha):
         raise ValueError("The CI receipt does not match the source attempt and trusted main revision")
     context = receipt.pr_context()
+    if receipt.check_kind != check_kind(receipt.head_ref):
+        raise ValueError("CI receipt check type does not match the demo head")
     pr = current_pr(github, event_pr(context))
     if pr["base"]["sha"] != receipt.base:
         raise ValueError("PR base changed since the source run")
@@ -260,7 +287,7 @@ def resolve_source(github, event, receipt, trusted_sha):
             raise ValueError(f"Cannot identify the latest published {mode} check on the PR head")
         row = checks["check_runs"][0]
         expected = {
-            **check_metadata(mode, run_id, attempt, receipt.base),
+            **check_metadata(mode, run_id, attempt, receipt.base, receipt.check_kind),
             "id": published.id, "head_sha": receipt.head, "status": "completed",
             "conclusion": published.conclusion,
         }
@@ -273,7 +300,8 @@ def resolve_source(github, event, receipt, trusted_sha):
                 f"mismatched {', '.join(mismatches)}"
             )
         signals[mode] = Signal(id=str(published.id), source=f"actions:{run_id}:{attempt}:{mode}",
-                               sha=receipt.head, status="pass" if published.conclusion == "success" else "fail")
+                               sha=receipt.head, status="pass" if published.conclusion == "success" else "fail",
+                               check_kind=receipt.check_kind)
     return context, signals
 
 
@@ -335,16 +363,85 @@ def compare_dependency_graph(github, merge_base, head, dependency):
     ) else "conflict"
 
 
+def revision_tree(github, sha):
+    commit = github.repo(f"git/commits/{sha}")
+    root = exact_sha(commit["tree"]["sha"])
+    tree = github.repo(f"git/trees/{root}", query={"recursive": 1})
+    if commit["sha"] != sha or tree["sha"] != root or tree.get("truncated") is not False:
+        raise ValueError("Cannot verify the complete Git tree for the demo revision")
+    entries = {entry["path"]: entry for entry in tree["tree"] if entry["type"] != "tree"}
+    if len(entries) != sum(entry["type"] != "tree" for entry in tree["tree"]):
+        raise ValueError("Git tree contains duplicate paths")
+    return entries
+
+
+def markdown_blob(github, entry):
+    if entry["type"] != "blob" or entry["mode"] not in {"100644", "100755"}:
+        raise ValueError("Markdown must be a regular file")
+    sha = exact_sha(entry["sha"])
+    size = entry["size"]
+    if type(size) is not int or not 0 <= size <= MAX_MARKDOWN_BYTES:
+        raise ValueError("Markdown file exceeds the demo text limit")
+    blob = github.repo(f"git/blobs/{sha}")
+    if blob["sha"] != sha or blob["size"] != size or blob["encoding"] != "base64":
+        raise ValueError("Cannot verify Markdown blob metadata")
+    raw = base64.b64decode("".join(blob["content"].split()), validate=True)
+    if len(raw) != size or re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", raw):
+        raise ValueError("Markdown must be complete UTF-8 text")
+    return raw.decode("utf-8")
+
+
+def markdown_changes(github, base, head, rows):
+    paths = {row["filename"] for row in rows}
+    if (not paths or len(paths) != len(rows)
+            or any(not ordinary_markdown(row["filename"]) or row["status"] not in {"added", "modified"}
+                   or row.get("previous_filename") is not None for row in rows)):
+        raise ValueError("Expected only ordinary Markdown additions or edits")
+    before, after = revision_tree(github, base), revision_tree(github, head)
+    def git_objects(tree):
+        return {path: (entry["type"], entry["mode"], entry["sha"]) for path, entry in tree.items()}
+
+    old_objects, new_objects = git_objects(before), git_objects(after)
+    if paths != {path for path in old_objects.keys() | new_objects.keys()
+                 if old_objects.get(path) != new_objects.get(path)}:
+        raise ValueError("The PR file list does not cover the exact Git tree changes")
+    old_blobs = {entry["sha"] for entry in before.values() if entry["type"] == "blob"}
+    files = []
+    for row in sorted(rows, key=lambda item: item["filename"]):
+        path, status = row["filename"], row["status"]
+        old, new = before.get(path), after.get(path)
+        if (not new or (old is None) != (status == "added")
+                or (old and old["mode"] != new["mode"]) or (not old and new["sha"] in old_blobs)):
+            raise ValueError("Markdown scope excludes copies, deletions, and mode changes")
+        old_text = markdown_blob(github, old) if old else ""
+        new_text = markdown_blob(github, new)
+        # Compute a complete text diff from verified objects; compare API patches can be truncated.
+        lines = unified_diff(StringIO(old_text, newline="\n").readlines(),
+                             StringIO(new_text, newline="\n").readlines())
+        patch = "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
+        if not patch or len(patch) > MAX_MARKDOWN_PATCH:
+            raise ValueError("Markdown change is empty or exceeds the demo patch limit")
+        files.append(ChangedFile(path=path, status=status, previous_path=None, excerpt=patch, incomplete=False))
+    return files
+
+
 def changes(github, pr):
     head, base = exact_sha(pr["head"]["sha"]), exact_sha(pr["base"]["sha"])
     comparison = github.repo(f"compare/{base}...{head}")
     merge_base = exact_sha(comparison["merge_base_commit"]["sha"])
     raw_files = comparison["files"]
-    complete = len(raw_files) == pr["changed_files"] and len(raw_files) <= 40
+    complete = len(raw_files) == pr["changed_files"] and len(raw_files) <= MAX_CHANGED_FILES
     dep, coverage = None, "incomplete"
     if complete and merge_base == base:
         coverage = "unsupported"
-        if {f["filename"] for f in raw_files} == DEMO_PATHS and all(f["status"] == "modified" for f in raw_files):
+        if check_kind(pr["head"]["ref"]) == "markdown":
+            try:
+                files = markdown_changes(github, base, head, raw_files)
+            except (KeyError, TypeError, ValueError) as exc:
+                print(f"Markdown scope verification failed: {exc}", file=sys.stderr)
+            else:
+                return merge_base, files, complete, None, "verified_docs"
+        elif {f["filename"] for f in raw_files} == DEMO_PATHS and all(f["status"] == "modified" for f in raw_files):
             try:
                 dep = changed_dependency(github.file(MANIFEST, merge_base), github.file(MANIFEST, head),
                                          github.file(LOCK, merge_base), github.file(LOCK, head))
@@ -356,7 +453,7 @@ def changes(github, pr):
                     raise
                 coverage = "incomplete"
     files = []
-    for row in raw_files[:40]:
+    for row in raw_files[:MAX_CHANGED_FILES]:
         # Send excerpts only after proving the content consists of the vetted demo edit.
         patch = row.get("patch") if dep is not None else None
         files.append(ChangedFile(path=row["filename"], status=row["status"], previous_path=row.get("previous_filename"),
@@ -414,6 +511,7 @@ def snapshot(github, event, *, signals):
         version=1, repository=DEMO_REPO, base_ref=DEMO_BASE, number=number, event=event["action"],
         head=head, base=base, merge_base=merge_base, author=pr["user"]["login"], files=files,
         files_complete=complete, dependency=dep, coverage=coverage, dependency_graph=graph,
+        check_kind=check_kind(pr["head"]["ref"]),
         release_note=demo_release_note(dep.name, dep.before, dep.after) if dep else None,
         ci=signals["ci"], contract=signals["contract"],
         approval=None, code_owner=None, draft=pr["draft"], mergeable=pr["mergeable"],
@@ -475,6 +573,7 @@ class Recommendation(WireModel):
     policy_reason: DecisionCode
     policy_version: DecisionCode
     contract_check: DecisionCode
+    check_kind: CheckKind = "npm"
     trace_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
     agent_error: DecisionCode | None
     review_topic: Literal["optional_null_compatibility"] | None = None
@@ -502,19 +601,21 @@ def assessed_pr(github, event, recommendation, *, merged_sha=None):
 
 
 def verify_eligibility(github, event, recommendation, refresh):
+    expected_kind = check_kind(event_pr(event)["head"]["ref"])
     if (recommendation.policy_outcome != "eligible" or recommendation.policy_reason != "policy_passed"
-            or recommendation.agent_error is not None or recommendation.contract_check != "pass"
+            or recommendation.agent_error is not None or recommendation.check_kind != expected_kind
+            or recommendation.contract_check != ("not_applicable" if expected_kind == "markdown" else "pass")
             or recommendation.policy_version != LIVE_POLICY_VERSION):
         raise ValueError("GitHub automation requires a successful current-policy recommendation")
     assessed_pr(github, event, recommendation)
     latest = refresh()
-    if (latest.number != event_pr(event)["number"] or not latest.review_digest
+    if (latest.number != event_pr(event)["number"] or latest.check_kind != expected_kind or not latest.review_digest
             or evidence_digest(latest) != recommendation.evidence_digest):
         raise ValueError("PR evidence changed since assessment; reassess before write-back")
     fresh = latest.to_snapshot()
     blocker = check_merge_evidence(fresh.pr, recommendation.assessed_sha, allowed_paths=DEMO_PATHS,
                                    scope_reason=fresh.scope_reason, evidence_gap=fresh.evidence_gap,
-                                   require_reviews=False)
+                                   require_reviews=False, docs_only=fresh.docs_only)
     if blocker is not None:
         raise ValueError(f"Current PR evidence failed policy: {blocker.reason}")
     return assessed_pr(github, event, recommendation)
@@ -652,7 +753,8 @@ def merge_pr(github, event, recommendation, *, enabled, review_id, refresh):
 
 
 def report_pr(github, event, recommendation, *, run_url, review_id, merge_result, merged_sha, waiting=None):
-    if (merge_result not in {"success", "failure", "skipped"}
+    if (recommendation.check_kind != check_kind(event_pr(event)["head"]["ref"])
+            or merge_result not in {"success", "failure", "skipped"}
             or (merge_result == "success" and (not review_id or bool(merged_sha) == bool(waiting)))
             or (merge_result != "success" and (merged_sha or waiting))
             or (waiting and waiting not in WAITING)
@@ -678,14 +780,18 @@ def report_pr(github, event, recommendation, *, run_url, review_id, merge_result
         next_step = WAITING[waiting]
     elif review_id:
         title = ":white_check_mark: Approved by automation"
-        next_step = "Auto-merge is disabled. The PR stays open."
+        next_step = ("Policy marks this PR eligible for merge; GitHub readiness was not verified. "
+                     "Auto-merge is disabled, so the PR stays open."
+                     if recommendation.check_kind == "markdown" else "Auto-merge is disabled. The PR stays open.")
     elif recommendation.policy_outcome == "eligible":
         title = ":warning: Approval not confirmed"
         next_step = "Inspect the approval job. No automated merge was attempted."
     else:
         title = (":no_entry: Blocked" if recommendation.policy_outcome == "blocked"
                  else ":warning: Needs human review")
-        next_step = ("Fix the failing `customerId` contract check before retrying."
+        next_step = ("The Markdown scope check failed; the npm contract was not run."
+                     if recommendation.policy_reason == "contract_fail" and recommendation.check_kind == "markdown"
+                     else "Fix the failing `customerId` contract check before retrying."
                      if recommendation.policy_reason == "contract_fail"
                      else "A maintainer should review the evidence and resolve the stated blocker.")
         if (recommendation.review_topic == "optional_null_compatibility"
@@ -694,11 +800,15 @@ def report_pr(github, event, recommendation, *, run_url, review_id, merge_result
             next_step = ("CI and the `customerId` contract passed. The release note says the serializer now "
                          "omits `displayName` when it is explicitly `null`. Check whether downstream "
                          "consumers distinguish a missing field from an explicit `null`.")
+    contract = f"`{recommendation.contract_check}`"
+    if recommendation.check_kind == "markdown":
+        contract = (DOCS_CHECK_SUMMARY if recommendation.contract_check == "not_applicable"
+                    else f"Markdown scope check: {contract}; the npm runtime contract was not run.")
     body = (
         f"{COMMENT_MARKER}\n### PR recommendation: {title}\n\n"
         f"- Reason: `{recommendation.policy_reason}` (`{recommendation.policy_version}`)\n"
         f"- Assessed head: `{recommendation.assessed_sha}`\n"
-        f"- Contract check: `{recommendation.contract_check}`\n"
+        f"- Contract check: {contract}\n"
         f"- Evidence: [Actions run]({run_url}), trace `{recommendation.trace_id}`\n"
         f"\n**Next step:** {next_step}"
     )
@@ -821,10 +931,13 @@ def main():
                 else None
             )
             recommendation = Recommendation(**summary, assessed_base=snap.base, evidence_digest=evidence_digest(snap),
+                                            check_kind=snap.check_kind,
                                             review_topic=review_topic)
             with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
                 print("### PR recommendation\n\n```json", file=output)
-                print(json.dumps(summary, indent=2), "\n```", file=output)
+                print(json.dumps({**summary, "check_kind": snap.check_kind}, indent=2), "\n```", file=output)
+                if summary["contract_check"] == "not_applicable" and snap.check_kind == "markdown":
+                    print(DOCS_CHECK_SUMMARY, file=output)
             write_outputs(decision=recommendation.model_dump_json(), policy_outcome=recommendation.policy_outcome,
                           merge_enabled=str(os.environ.get("PR_DEMO_AUTO_MERGE") == "true").lower())
             return int(recommendation.agent_error is not None)
@@ -833,19 +946,25 @@ def main():
         base = exact_sha(pr["base"]["sha"])
         if expected["base"]["sha"] != base:
             raise ValueError("PR base changed before testing")
-        verify_catalog(github, base)
-        _, _, _, dep, _ = changes(github, pr)
-        if dep is None:
-            raise ValueError("No verified synthetic dependency to test")
+        kind = check_kind(pr["head"]["ref"])
+        if kind == "npm":
+            verify_catalog(github, base)
+        _, _, _, dep, coverage = changes(github, pr)
         latest = current_pr(github, expected)
         if latest["base"]["sha"] != pr["base"]["sha"]:
             raise ValueError("PR base changed before the demo test")
-        result = subprocess.run(
-            ["node", str(ROOT / DEMO_DIR / "test.cjs"), args.mode, dep.name, dep.after], check=False,
-        ).returncode
+        if kind == "markdown":
+            result = int(coverage != "verified_docs")
+            print(DOCS_CHECK_SUMMARY if not result else "Markdown-only scope verification failed; npm not run.")
+        else:
+            if dep is None:
+                raise ValueError("No verified synthetic dependency to test")
+            result = subprocess.run(
+                ["node", str(ROOT / DEMO_DIR / "test.cjs"), args.mode, dep.name, dep.after], check=False,
+            ).returncode
         if result not in (0, 1):
             raise ValueError(f"The demo harness did not complete normally (exit {result})")
-        write_outputs(tested_head=f"{exact_sha(pr['head']['sha'])}:{base}")
+        write_outputs(tested_head=tested_revision(exact_sha(pr["head"]["sha"]), base, kind))
         return result
     except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"PR demo {args.mode} failed: {exc}\n")
