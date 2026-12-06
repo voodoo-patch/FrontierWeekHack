@@ -2,12 +2,14 @@ import asyncio
 import json
 import unittest
 from contextlib import nullcontext
+from dataclasses import replace
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 
+from pydantic import ValidationError
 from starlette.testclient import TestClient
 
-from prototype.agents import LocalAgents
+from prototype.agents import LocalAgents, reviewer_input
 from prototype.demo_case import update
 from prototype.fixtures import load_cases
 from prototype.github_intake import (
@@ -41,7 +43,7 @@ class MockGitHub:
         self.jobs = [
             {"id": 5, "run_id": 11, "name": CI_JOB_NAMES["ci"], "status": "completed", "conclusion": "success"},
             {"id": 6, "run_id": 11, "name": CI_JOB_NAMES["contract"], "status": "completed",
-             "conclusion": "success" if case == "minor-pass" else "failure"},
+             "conclusion": "success" if load_cases()[case].contract.status == "pass" else "failure"},
         ]
         self.receipt = CiReceipt(version=1, run_id=11, attempt=1, workflow_sha=OLD_BASE,
                                  number=7, head_ref=self.pr["head"]["ref"], head=HEAD, base=BASE,
@@ -112,7 +114,7 @@ class IntakeTests(unittest.TestCase):
         for case, expected in {
             "minor-pass": ("eligible", "policy_passed"),
             "minor-contract-fail": ("blocked", "contract_fail"),
-            "major-contract-fail": ("blocked", "version_out_of_scope"),
+            "minor-compat-risk": ("needs human review", "assessment_uncertain"),
         }.items():
             with self.subTest(case=case):
                 github = MockGitHub(case)
@@ -125,6 +127,36 @@ class IntakeTests(unittest.TestCase):
                 result = asyncio.run(assess_snapshot(collected.to_snapshot(), LocalAgents()))
                 self.assertEqual((result["policy_outcome"], result["policy_reason"]), expected)
                 self.assertEqual(result["assessed_sha"], HEAD)
+
+    def test_green_check_escalation_depends_on_reviewer_and_bound_release_evidence(self):
+        collected = MockGitHub("minor-compat-risk").collect()
+        snap = collected.to_snapshot()
+        local = LocalAgents()
+        classification = local.classify(snap)
+        self.assertIsNotNone(collected.release_note)
+        self.assertEqual((collected.ci.status, collected.contract.status), ("pass", "pass"))
+        self.assertEqual(reviewer_input(snap, classification)["release_note"], collected.release_note)
+        self.assertNotIn("release_note", snap.classifier_input())
+        for bad_note in (None, "Unverified PR text"):
+            altered = collected.model_dump()
+            altered["release_note"] = bad_note
+            with self.assertRaisesRegex(ValidationError, "release evidence does not match"):
+                DemoSnapshot.model_validate(altered)
+            self.assertNotEqual(evidence_digest(collected),
+                                evidence_digest(collected.model_copy(update={"release_note": bad_note})))
+
+        with TestClient(create_host(lambda: nullcontext(local))) as client:
+            self.assertEqual(client.post("/invocations", json={"demo_snapshot": altered}).status_code, 400)
+            response = client.post("/invocations", json={"demo_snapshot": collected.model_dump()})
+        self.assertEqual(response.status_code, 200, response.text)
+        reviewed = response.json()
+        self.assertEqual((reviewed["policy_outcome"], reviewed["policy_reason"], reviewed["contract_check"]),
+                         ("needs human review", "assessment_uncertain", "pass"))
+
+        baseline = local.assess(snap, classification)
+        with patch.object(local, "assess", return_value=replace(baseline, unknowns=())):
+            accepted = asyncio.run(assess_snapshot(snap, local))
+        self.assertEqual((accepted["policy_outcome"], accepted["policy_reason"]), ("eligible", "policy_passed"))
 
     def test_scripts_and_lockfile_changes_are_not_dependency_only(self):
         github = MockGitHub("minor-pass")
@@ -479,3 +511,19 @@ class WritebackTests(unittest.TestCase):
             report_pr(self.client, self.github.event, decision, run_url=url, review_id=None,
                       merge_result="skipped", merged_sha=None)
         self.assertEqual([method for _, method, _ in self.writes], ["POST"])
+
+    def test_green_checks_with_review_uncertainty_cannot_write_approval_or_merge(self):
+        decision = self.decision.model_copy(update={
+            "policy_outcome": "needs human review", "policy_reason": "assessment_uncertain",
+            "review_topic": "optional_null_compatibility",
+        })
+        with self.assertRaisesRegex(ValueError, "requires a successful"):
+            approve_pr(self.client, self.github.event, decision, refresh=self.github.collect)
+        with self.assertRaisesRegex(ValueError, "requires a successful"):
+            merge_pr(self.client, self.github.event, decision, enabled="true", review_id=37,
+                     refresh=self.github.collect)
+        self.assertFalse(self.writes)
+        report_pr(self.client, self.github.event, decision, review_id=None, merge_result="skipped", merged_sha=None,
+                  run_url=f"https://github.com/{DEMO_REPO}/actions/runs/11/attempts/1")
+        self.assertIn("CI and the `customerId` contract passed", self.comments[-1]["body"])
+        self.assertIn("missing field from an explicit `null`", self.comments[-1]["body"])

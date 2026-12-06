@@ -47,17 +47,17 @@ An `eligible` verdict permits an ordinary Actions bot approval on the exact head
 
 ## Demo evidence and evaluation
 
-The demo contract decodes JSON and asserts the exact `customerId` field. The vetted logger upgrade preserves it. Both serializer upgrades change it to `CustomerId`, even though the ordinary test accepts the value.
+The contract checks the exact `customerId` field. The second serializer example passes that contract but omits `displayName` when it is explicitly `null`. A release note from trusted code, matched to the verified version transition, asks the reviewer to consider consumers that distinguish `null` from a missing field. The PR cannot supply or change that note.
 
-| Scenario | Contract check in local JavaScript harness | Policy outcome in local and Foundry-hosted replay |
+| Scenario | CI / contract | Expected approval outcome |
 |---|---|---|
-| Minor logger upgrade, `1.2.0` to `1.3.0` | Pass | `eligible` / `policy_passed` |
-| Minor serializer upgrade, `1.2.0` to `1.3.0` | Fail | `blocked` / `contract_fail` |
-| Major serializer upgrade, `1.2.0` to `2.0.0` | Fail | `blocked` / `version_out_of_scope` |
+| Minor logger upgrade, `1.2.0` to `1.3.0` | Pass / pass | `eligible` / `policy_passed` |
+| Minor serializer upgrade, `1.2.0` to `1.3.0` | Pass / fail | `blocked` / `contract_fail` |
+| Minor serializer upgrade, `1.2.0` to `1.4.0` | Pass / pass | `needs human review` / `assessment_uncertain` |
 
-The three synthetic snapshots ran through the two model-backed prompt agents on `pr-auto-merge-workflow-v2` (version 1) in the existing Foundry project. All returned recommendation-only results. A separate opted-in fixture run confirmed the in-memory simulation. A maintainer observed an earlier live Actions run invoke Foundry, return a low-risk `no_impact_detected` assessment, and publish a comment asking for review on the minor logger PR. The new automated approval and merge gates were exercised against mocked GitHub responses; the trusted workflow has not yet posted a live approval or merged a PR.
+The trusted GitHub workflow approved the routine logger PR with auto-merge off and blocked the contract-failing serializer PR. The new green-check serializer scenario replaces the former major-upgrade demo; the major upgrade remains an offline policy regression. The expected outcomes above distinguish passing checks from an assessment that permits automation. No automated merge is part of this rollout.
 
-Application Insights showed classification, handoff validation, risk review, and policy spans for all three hosted replays. Only the opted-in fixture had a simulation span.
+Direct Foundry model calls with both updated prompts and synthetic PR evidence reproduced all three outcomes. For the green-check case, the reviewer found no impact to the tested contract and flagged the unverified effect of omitting `displayName`. This was a model replay, not a live GitHub run of the replacement PR. Earlier Application Insights traces showed classification, handoff validation, risk review, and policy spans. Only the opted-in fixture had a simulation span.
 
 In direct Foundry prompt-agent probes, the classifier identified the docs, pipeline, and mixed examples correctly. The reviewer flagged a deliberately wrong docs-only handoff and still identified the serializer's contract failure. The standalone Foundry Evaluation UI was not run. The deterministic suite separately checks revision and evidence binding, policy blockers, and fixture/live isolation. Synthetic examples do not establish production accuracy or predict incident rates.
 

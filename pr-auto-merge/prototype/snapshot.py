@@ -10,7 +10,7 @@ from .policy import CONTRACT_CHECK_ID, Evidence, PullRequest, version_category
 DEMO_REPO = "voodoo-patch/FrontierWeekHack"
 DEMO_BASE = "demo/pr-intake-base"
 DEMO_HEADS = frozenset(f"demo/pr-intake-{case}" for case in (
-    "minor-pass", "minor-contract-fail", "major-contract-fail",
+    "minor-pass", "minor-contract-fail", "minor-compat-risk",
 ))
 DEMO_DIR = "pr-auto-merge/demo/npm"
 DEMO_PATHS = frozenset(f"{DEMO_DIR}/{name}" for name in ("package.json", "package-lock.json"))
@@ -18,6 +18,17 @@ SHA = Annotated[str, Field(pattern=r"^[a-f0-9]{40}$")]
 PathText = Annotated[str, Field(min_length=1, max_length=500)]
 Category = Literal["dependency_update", "docs_only", "pipeline", "mixed", "unknown"]
 CATEGORIES = ("dependency_update", "docs_only", "pipeline", "mixed", "unknown")
+OPTIONAL_NULL_RELEASE_NOTE = (
+    "The serializer now omits `displayName` when explicitly set to `null`. The previous version emitted "
+    "`\"displayName\": null`. The `customerId` contract check does not exercise this optional field. "
+    "Downstream handling of the difference has not been verified."
+)
+
+
+def demo_release_note(name: str, before: str, after: str) -> str | None:
+    if (name, before, after) == ("example-serializer", "1.2.0", "1.4.0"):
+        return OPTIONAL_NULL_RELEASE_NOTE
+    return None
 
 
 class WireModel(BaseModel):
@@ -65,6 +76,7 @@ class DemoSnapshot(WireModel):
     files: Annotated[list[ChangedFile], Field(max_length=40)]
     files_complete: bool
     dependency: Dependency | None
+    release_note: Annotated[str, Field(max_length=500)] | None = None
     coverage: Literal["verified", "unsupported", "incomplete", "not_dependency_only"]
     dependency_graph: Literal["matched", "not_available", "not_comparable", "conflict"]
     ci: Signal | None
@@ -90,6 +102,10 @@ class DemoSnapshot(WireModel):
             or any(f.status != "modified" or f.previous_path for f in self.files)
         ):
             raise ValueError("verified dependency changes require both demo files only")
+        dep = self.dependency
+        expected_note = demo_release_note(dep.name, dep.before, dep.after) if dep else None
+        if self.release_note != expected_note:
+            raise ValueError("release evidence does not match the verified demo dependency transition")
         if any(s and s.sha != self.head for s in (self.ci, self.contract, self.approval, self.code_owner)):
             raise ValueError("live evidence must refer to the exact head")
         return self

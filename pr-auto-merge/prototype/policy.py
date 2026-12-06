@@ -5,7 +5,7 @@ from typing import Literal
 
 
 POLICY_VERSION = "dependency-pilot-v2"
-LIVE_POLICY_VERSION = "dependency-pilot-v3"
+LIVE_POLICY_VERSION = "dependency-pilot-v4"
 MAX_RISK = 0.30
 MIN_CONFIDENCE = 0.85
 ALLOWED_DEPENDENCIES = frozenset({"example-logger", "example-serializer"})

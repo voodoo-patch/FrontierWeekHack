@@ -1,15 +1,22 @@
 #Requires -Version 5.1
 [CmdletBinding(SupportsShouldProcess)]
-param()
+param(
+    [ValidateSet('all', 'minor-compat-risk')]
+    [string] $Case = 'all'
+)
 
 $ErrorActionPreference = 'Stop'
 $repo = 'voodoo-patch/FrontierWeekHack'
 $remote = "https://github.com/$repo.git"
 $base = 'demo/pr-intake-base'
+$createAll = $Case -eq 'all'
 $cases = [ordered]@{
     'minor-pass' = 'Minor logger upgrade (contract passes)'
     'minor-contract-fail' = 'Minor serializer upgrade (contract fails)'
-    'major-contract-fail' = 'Major serializer upgrade (out of scope)'
+    'minor-compat-risk' = 'Minor serializer upgrade (optional-field compatibility risk)'
+}
+if (-not $createAll) {
+    $cases = [ordered]@{ $Case = $cases[$Case] }
 }
 $files = @(
     'pr-auto-merge/demo/npm/package-lock.json',
@@ -51,13 +58,22 @@ foreach ($entry in $triggers.GetEnumerator()) {
     if ($workflow -cnotmatch "(?m)^  $($entry.Value):[ \t]*\r?$") {
         throw "Publish $path with its $($entry.Value) trigger on main first."
     }
+    if ($entry.Value -eq 'pull_request_target') {
+        foreach ($head in $heads) {
+            if (-not $workflow.Contains('"' + $head + '"')) {
+                throw "Publish $path with '$head' in the demo head allowlist on main first."
+            }
+        }
+    }
 }
 $canPush = & gh api --hostname github.com "repos/$repo" --jq '.permissions.push'
 if ($LASTEXITCODE -ne 0 -or $canPush -ne 'true') {
     throw "Sign in to gh with an account that can push to $repo and create same-repository PRs."
 }
 
-if (-not $PSCmdlet.ShouldProcess("$repo -> $base", 'Publish three demo branches, open PRs, and trigger synchronize')) {
+$operation = if ($createAll) { 'Publish three demo branches, open PRs, and trigger synchronize' }
+    else { 'Publish the compatibility-risk branch and open its PR' }
+if (-not $PSCmdlet.ShouldProcess("$repo -> $base", $operation)) {
     return
 }
 
@@ -69,33 +85,35 @@ try {
     $createLeases = @()
     $followUps = @()
     $updateLeases = @()
-    foreach ($case in $cases.Keys) {
-        $head = "demo/pr-intake-$case"
+    foreach ($scenario in $cases.Keys) {
+        $head = "demo/pr-intake-$scenario"
         $ref = "refs/heads/$head"
         Invoke-GitCommand @('-C', $worktree, 'switch', '--detach', $baseSha) | Out-Host
         Push-Location (Join-Path $worktree 'pr-auto-merge')
         try {
-            & python -B -m prototype.demo_case $case
-            if ($LASTEXITCODE -ne 0) { throw "Could not generate $case. Activate the lab's Python environment first." }
+            & python -B -m prototype.demo_case $scenario
+            if ($LASTEXITCODE -ne 0) { throw "Could not generate $scenario. Activate the lab's Python environment first." }
         }
         finally { Pop-Location }
         Invoke-GitCommand (@('-C', $worktree, 'add', '--') + $files)
-        Invoke-GitCommand @('-C', $worktree, 'commit', '-m', "Demo: $($cases[$case])") | Out-Host
+        Invoke-GitCommand @('-C', $worktree, 'commit', '-m', "Demo: $($cases[$scenario])") | Out-Host
         $sha = Invoke-GitCommand @('-C', $worktree, 'rev-parse', 'HEAD')
         $changed = @(Invoke-GitCommand @('-C', $worktree, 'diff', '--name-only', $baseSha, $sha))
         if ($changed.Count -ne $files.Count -or ($changed | Where-Object { $_ -cnotin $files })) {
-            throw "Unexpected files changed for $case; no demo branch was pushed."
+            throw "Unexpected files changed for $scenario; no demo branch was pushed."
         }
         $initial += "${sha}:$ref"
         $createLeases += "--force-with-lease=${ref}:"
 
-        Invoke-GitCommand @('-C', $worktree, 'commit', '--allow-empty', '-m', "Demo: trigger synchronize for $case") | Out-Host
-        $nextSha = Invoke-GitCommand @('-C', $worktree, 'rev-parse', 'HEAD')
-        $parent = Invoke-GitCommand @('-C', $worktree, 'rev-parse', "$nextSha^")
-        if ($parent -cne $sha) { throw "The follow-up commit for $case must extend its initial commit." }
-        Invoke-GitCommand @('-C', $worktree, 'diff', '--quiet', $sha, $nextSha)
-        $followUps += "${nextSha}:$ref"
-        $updateLeases += "--force-with-lease=${ref}:$sha"
+        if ($createAll) {
+            Invoke-GitCommand @('-C', $worktree, 'commit', '--allow-empty', '-m', "Demo: trigger synchronize for $scenario") | Out-Host
+            $nextSha = Invoke-GitCommand @('-C', $worktree, 'rev-parse', 'HEAD')
+            $parent = Invoke-GitCommand @('-C', $worktree, 'rev-parse', "$nextSha^")
+            if ($parent -cne $sha) {             throw "The follow-up commit for $scenario must extend its initial commit." }
+            Invoke-GitCommand @('-C', $worktree, 'diff', '--quiet', $sha, $nextSha)
+            $followUps += "${nextSha}:$ref"
+            $updateLeases += "--force-with-lease=${ref}:$sha"
+        }
     }
 
     $currentRefs = @(Invoke-GitCommand (@('-C', $root, 'ls-remote', '--heads', $remote) + $refs))
@@ -105,16 +123,18 @@ try {
     # The first push can only create refs; the second can only advance our initial commits.
     $push = @('-C', $worktree, 'push', '--atomic', '--no-follow-tags')
     Invoke-GitCommand ($push + $createLeases + @($remote) + $initial) | Out-Host
-    foreach ($case in $cases.Keys) {
-        $head = "demo/pr-intake-$case"
+    foreach ($scenario in $cases.Keys) {
+        $head = "demo/pr-intake-$scenario"
         $url = & gh pr create --repo "github.com/$repo" --base $base --head $head `
-            --title "PR intake demo: $($cases[$case])" `
+            --title "PR intake demo: $($cases[$scenario])" `
             --body 'Synthetic dependency update for the Foundry recommendation-only demo. Do not merge.'
         if ($LASTEXITCODE -ne 0) { throw "Could not open the PR for $head. The demo branches may already be published." }
-        Write-Host "$($case): $url"
+        Write-Host "${scenario}: $url"
     }
-    Invoke-GitCommand ($push + $updateLeases + @($remote) + $followUps) | Out-Host
-    Write-Host 'Pushed all three follow-up commits. Request reviews on those final heads.'
+    if ($followUps.Count -gt 0) {
+        Invoke-GitCommand ($push + $updateLeases + @($remote) + $followUps) | Out-Host
+        Write-Host 'Pushed the follow-up commits. Request reviews on those final heads.'
+    }
 }
 finally {
     & git -C $root worktree remove --force $worktree

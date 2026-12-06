@@ -35,17 +35,31 @@ def deploy(endpoint: str, model: str) -> None:
         CodeConfiguration, FixedRatioVersionSelectionRule, HostedAgentDefinition, ProtocolVersionRecord,
         VersionSelector,
     )
+    from azure.core.exceptions import ResourceNotFoundError
     from azure.identity import DefaultAzureCredential
 
     with foundry_agents(endpoint, model, hosted_names=True) as agents:
+        try:
+            hosted = agents.client.agents.get(NAME)
+        except ResourceNotFoundError:
+            print(f"{NAME} does not exist yet.", flush=True)
+        else:
+            versions = agents.client.agents.list_versions(NAME, limit=1, order="desc")
+            latest = next(iter(versions), None)
+            print(f"{NAME} previous selector: {hosted.agent_endpoint.version_selector}; "
+                  f"latest version: {latest.version if latest else None}.", flush=True)
         for role in ROLES:
             ref = agents.register(role)
             config = agents.client.agents.get(ref["name"]).agent_endpoint
+            previous = config.version_selector
             config.version_selector = VersionSelector(version_selection_rules=[
                 FixedRatioVersionSelectionRule(agent_version=ref["version"], traffic_percentage=100),
             ])
-            agents.client.agents.update_details(ref["name"], agent_endpoint=config)
-    print("Registered and pinned dedicated prompt agent versions.", flush=True)
+            updated = agents.client.agents.update_details(ref["name"], agent_endpoint=config)
+            rules = updated.agent_endpoint.version_selector.version_selection_rules
+            if len(rules) != 1 or (rules[0].agent_version, rules[0].traffic_percentage) != (ref["version"], 100):
+                raise RuntimeError(f"Foundry did not pin {ref['name']} to version {ref['version']}")
+            print(f"{ref['name']} routes to version {ref['version']} (previous selector: {previous}).", flush=True)
 
     package = source_package()
     with DefaultAzureCredential() as credential, AIProjectClient(endpoint, credential, retry_total=0) as project:
@@ -80,6 +94,17 @@ def deploy(endpoint: str, model: str) -> None:
                 print(f"Hosted version status: {status}", flush=True)
                 last_status = status
             if status == "active":
+                selected = project.agents.get(NAME).agent_endpoint.version_selector
+                rules = selected.version_selection_rules
+                if (len(rules) != 1 or rules[0].traffic_percentage != 100
+                        or rules[0].agent_version not in (version.version, "@latest")):
+                    raise RuntimeError(f"{NAME} version {version.version} is active but not selected for all traffic")
+                if rules[0].agent_version == "@latest":
+                    versions = project.agents.list_versions(NAME, limit=1, order="desc")
+                    latest = next(iter(versions), None)
+                    if latest is None or latest.version != version.version:
+                        raise RuntimeError(f"{NAME} latest version is not the newly deployed version {version.version}")
+                print(f"{NAME} endpoint selector: {selected}", flush=True)
                 return
             if status == "failed":
                 raise RuntimeError(f"Hosted version provisioning failed: {current.get('error')}")
@@ -97,6 +122,7 @@ def smoke(endpoint: str) -> None:
     examples = [
         ({"case": "minor-pass", "simulate_merge": True}, ("merged", "policy_passed")),
         ({"case": "minor-contract-fail", "simulate_merge": True}, ("blocked", "contract_fail")),
+        ({"case": "minor-compat-risk", "simulate_merge": True}, ("needs human review", "assessment_uncertain")),
         ({"case": "minor-pass"}, ("needs human review", "recommendation_only")),
     ]
     with DefaultAzureCredential() as credential:
@@ -116,6 +142,8 @@ def smoke(endpoint: str) -> None:
             if ((result.get("outcome"), result.get("reason")) != expected
                     or result.get("simulation_only") is not True or result.get("agent_error")):
                 raise RuntimeError(f"Unexpected result for {payload}: {result}")
+            if payload["case"] == "minor-compat-risk" and result.get("contract_check") != "pass":
+                raise RuntimeError("The compatibility-risk fixture did not report a passing contract")
             print(json.dumps(result), flush=True)
 
 
@@ -124,7 +152,7 @@ def main() -> None:
     actions = parser.add_mutually_exclusive_group(required=True)
     actions.add_argument("--package", type=Path, help="Write an allowlisted source ZIP without contacting Azure.")
     actions.add_argument("--deploy", action="store_true", help=f"Deploy {NAME} to the configured existing project.")
-    actions.add_argument("--smoke", action="store_true", help="Invoke the deployed endpoint with three demo cases.")
+    actions.add_argument("--smoke", action="store_true", help="Invoke the deployed endpoint with the demo cases.")
     args = parser.parse_args()
     if args.package:
         with args.package.open("xb") as file:

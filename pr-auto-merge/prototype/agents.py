@@ -6,7 +6,7 @@ from typing import Literal, Protocol
 from .policy import (
     CONTRACT_CHECK_ID, Assessment, contract_status, evidence_ids, version_category,
 )
-from .snapshot import CATEGORIES, Classification, PrSnapshot
+from .snapshot import CATEGORIES, Classification, PrSnapshot, demo_release_note
 
 Role = Literal["change-classifier", "risk-reviewer"]
 ROLES: tuple[Role, ...] = ("change-classifier", "risk-reviewer")
@@ -38,9 +38,13 @@ risk and confidence (numbers from 0 to 1), contract (no_impact_detected/known_im
 (copy each check or review object's id verbatim, e.g. ["ci", "{CONTRACT_CHECK_ID}", "approval",
 "code-owner"]; do not add descriptions, file IDs, or source/run IDs), and unknowns (list of strings, empty if none).
 For category, use the verified version change when available, otherwise return other.
-Use no_impact_detected only if the visible API is unchanged and the supplied contract check
-passed on the exact sha. A visible change or exact-sha failing contract test means known_impact.
-Otherwise the contract status is unknown. Judge risk separately from confidence. Do not invent
+For contract, judge the behavior covered by the supplied check. Use known_impact for a visible
+change to that contract or a failing exact-sha contract check. Use no_impact_detected if the
+exact-sha check passes and there is no visible change to the tested contract. Otherwise use
+unknown. A passing check is not evidence of broader compatibility. If a vetted release note
+describes a change outside the tested contract, record the specific unverified downstream
+compatibility question in unknowns. Do not assume that a consumer depends on that behavior.
+Judge risk separately from confidence. Do not invent
 evidence. Keep risk near 0.20 for a routine allowlisted update with no impact detected and all
 evidence present, and confidence near 0.95 when the supporting evidence is clear.
 Only {CONTRACT_CHECK_ID} is relevant contract evidence for this lab."""
@@ -67,9 +71,18 @@ SCHEMA_FIELDS = {
 def reviewer_input(snapshot: PrSnapshot, classification: Classification) -> dict:
     return {
         "pr": asdict(snapshot.pr), "changes": snapshot.classifier_input(),
-        "verification": snapshot.live.model_dump(exclude={"files", "dependency"}) if snapshot.live else None,
+        "verification": snapshot.live.model_dump(exclude={"files", "dependency", "release_note"})
+        if snapshot.live else None,
+        "release_note": release_evidence(snapshot),
         "classification": classification.model_dump(),
     }
+
+
+def release_evidence(snapshot: PrSnapshot) -> str | None:
+    if snapshot.live:
+        return snapshot.live.release_note
+    pr = snapshot.pr
+    return demo_release_note(pr.dependency, pr.before, pr.after)
 
 
 class LocalAgents:
@@ -86,10 +99,13 @@ class LocalAgents:
         pr = snapshot.pr
         contract = contract_status(pr)
         risks = {"no_impact_detected": 0.20, "known_impact": 0.80, "unknown": 0.50}
+        unknowns = ("contract_evidence",) if contract == "unknown" else ()
+        if release_evidence(snapshot):
+            unknowns += ("Whether consumers distinguish explicit null displayName from omission",)
         return Assessment(
             pr.sha, version_category(pr.before, pr.after), risks[contract],
             0.95 if contract != "unknown" else 0.50, contract, evidence_ids(pr),
-            ("contract_evidence",) if contract == "unknown" else (),
+            unknowns,
         )
 
 class AgentUnavailable(RuntimeError):

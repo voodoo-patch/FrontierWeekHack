@@ -16,6 +16,14 @@
     "serialized_field": "CustomerId"
   },
   {
+    "id": "minor-compat-risk",
+    "sha": "4444444444444444444444444444444444444444",
+    "dependency": "example-serializer",
+    "before": "1.2.0",
+    "after": "1.4.0",
+    "serialized_field": "customerId"
+  },
+  {
     "id": "major-contract-fail",
     "sha": "3333333333333333333333333333333333333333",
     "dependency": "example-serializer",

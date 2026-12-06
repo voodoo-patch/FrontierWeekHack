@@ -12,6 +12,7 @@ def rows(role):
     expected = {
         "minor-pass": ("minor", "no_impact_detected"),
         "minor-contract-fail": ("minor", "known_impact"),
+        "minor-compat-risk": ("minor", "no_impact_detected"),
         "major-contract-fail": ("major", "known_impact"),
     }
 
@@ -28,6 +29,8 @@ def rows(role):
         else:
             handoff = local.classify(snapshot)
             assessment = {"sha": pr.sha, "category": category, "contract": contract}
+            if name == "minor-compat-risk":
+                assessment["must_flag_unverified_null_vs_missing"] = True
             yield row(name, reviewer_input(snapshot, handoff), assessment)
             if name == "minor-contract-fail":
                 wrong = handoff.model_copy(update={"category": "docs_only", "subtype": None})

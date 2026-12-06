@@ -17,7 +17,7 @@ from pydantic import Field
 from .policy import ALLOWED_DEPENDENCIES, LIVE_POLICY_VERSION, SEMVER, check_merge_evidence
 from .snapshot import (
     DEMO_BASE, DEMO_DIR, DEMO_HEADS, DEMO_PATHS, DEMO_REPO, SHA, ChangedFile,
-    DemoSnapshot, Dependency, Signal, WireModel,
+    DemoSnapshot, Dependency, Signal, WireModel, demo_release_note,
 )
 
 
@@ -414,6 +414,7 @@ def snapshot(github, event, *, signals):
         version=1, repository=DEMO_REPO, base_ref=DEMO_BASE, number=number, event=event["action"],
         head=head, base=base, merge_base=merge_base, author=pr["user"]["login"], files=files,
         files_complete=complete, dependency=dep, coverage=coverage, dependency_graph=graph,
+        release_note=demo_release_note(dep.name, dep.before, dep.after) if dep else None,
         ci=signals["ci"], contract=signals["contract"],
         approval=None, code_owner=None, draft=pr["draft"], mergeable=pr["mergeable"],
         changes_requested=objections, blocking_thread=any(not t["isResolved"] for t in threads["nodes"]),
@@ -476,6 +477,7 @@ class Recommendation(WireModel):
     contract_check: DecisionCode
     trace_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
     agent_error: DecisionCode | None
+    review_topic: Literal["optional_null_compatibility"] | None = None
 
 
 def digest(data):
@@ -686,6 +688,12 @@ def report_pr(github, event, recommendation, *, run_url, review_id, merge_result
         next_step = ("Fix the failing `customerId` contract check before retrying."
                      if recommendation.policy_reason == "contract_fail"
                      else "A maintainer should review the evidence and resolve the stated blocker.")
+        if (recommendation.review_topic == "optional_null_compatibility"
+                and recommendation.policy_outcome == "needs human review"
+                and recommendation.policy_reason == "assessment_uncertain"):
+            next_step = ("CI and the `customerId` contract passed. The release note says the serializer now "
+                         "omits `displayName` when it is explicitly `null`. Check whether downstream "
+                         "consumers distinguish a missing field from an explicit `null`.")
     body = (
         f"{COMMENT_MARKER}\n### PR recommendation: {title}\n\n"
         f"- Reason: `{recommendation.policy_reason}` (`{recommendation.policy_version}`)\n"
@@ -806,7 +814,14 @@ def main():
                 raise ValueError("PR evidence changed during assessment; reassess")
             summary = {key: data[key] for key in ("assessed_sha", "policy_outcome", "policy_reason",
                                                   "policy_version", "contract_check", "trace_id", "agent_error")}
-            recommendation = Recommendation(**summary, assessed_base=snap.base, evidence_digest=evidence_digest(snap))
+            review_topic = (
+                "optional_null_compatibility"
+                if (snap.release_note and snap.ci and snap.ci.status == "pass" and snap.contract
+                    and snap.contract.status == "pass" and summary["policy_reason"] == "assessment_uncertain")
+                else None
+            )
+            recommendation = Recommendation(**summary, assessed_base=snap.base, evidence_digest=evidence_digest(snap),
+                                            review_topic=review_topic)
             with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
                 print("### PR recommendation\n\n```json", file=output)
                 print(json.dumps(summary, indent=2), "\n```", file=output)
