@@ -1,1 +1,1 @@
-exports.serialize = (customerId) => JSON.stringify({ customerId });
+exports.serialize = (customerId, { displayName } = {}) => JSON.stringify({ customerId, displayName });
