@@ -13,7 +13,7 @@ from agent_framework import WorkflowBuilder, WorkflowContext, executor
 from .agents import ROLES, Agents, AgentUnavailable, LocalAgents, foundry_agents, reviewer_input
 from .fixtures import load_cases
 from .policy import (
-    MAX_RISK, MIN_CONFIDENCE, POLICY_VERSION, Assessment, Decision, PullRequest,
+    LIVE_POLICY_VERSION, MAX_RISK, MIN_CONFIDENCE, POLICY_VERSION, Assessment, Decision, PullRequest,
     check_policy, evidence_items, evidence_statuses,
 )
 from .telemetry import Trace, azure_trace
@@ -143,7 +143,8 @@ async def assess_snapshot(
         with trace.span("pr.policy") as annotate:
             options = {"allowed_paths": DEMO_PATHS} if live else {}
             policy = check_policy(pr, assessment, pr.sha, scope_reason=classified.snapshot.scope_reason,
-                                  evidence_gap=classified.snapshot.evidence_gap, **options)
+                                  evidence_gap=classified.snapshot.evidence_gap,
+                                  require_reviews=live is None, **options)
             if policy.reason == "assessment_invalid" and error is not None:
                 policy = Decision("needs human review", error)
             if policy.outcome == "eligible" and classification and classification.unknowns:
@@ -166,7 +167,10 @@ async def assess_snapshot(
             "revision_changed": "Reassess the current head.",
             "recommendation_only": "Use the recommendation for manual review; simulation is disabled.",
         }
-        next_steps["policy_passed"] = "Review the recommendation in GitHub; no merge was performed."
+        next_steps["policy_passed"] = (
+            "Eligible for an automated GitHub review; no GitHub write was performed." if live
+            else "Review the recommendation in GitHub; no merge was performed."
+        )
         next_step = ("None; no real repository was changed." if outcome.outcome == "merged" else
                      next_steps.get(outcome.reason, "Review the evidence and resolve the stated blocker."))
         summary = Summary(pr.id, pr.sha, outcome.outcome, outcome.reason, next_step)
@@ -176,7 +180,7 @@ async def assess_snapshot(
         result: WorkflowResult = {
             "pr_id": summary.pr_id, "assessed_sha": summary.assessed_sha, "outcome": summary.outcome,
             "reason": summary.reason, "next_step": summary.next_step, "trace_id": trace.id,
-            "policy_version": POLICY_VERSION, "contract_check": statuses["contract"],
+            "policy_version": policy_version, "contract_check": statuses["contract"],
             "recommendation": "recommend_merge" if policy.outcome == "eligible" else "human_review",
             "agent_error": error, "policy_outcome": policy.outcome, "policy_reason": policy.reason,
             "classification": classification.category if classification else None,
@@ -190,9 +194,10 @@ async def assess_snapshot(
         .build()
     )
     pr = snapshot.pr
+    policy_version = LIVE_POLICY_VERSION if snapshot.live else POLICY_VERSION
     statuses = evidence_statuses(pr)
     with trace.span(
-        "pr.workflow", pr_id=pr.id, assessed_sha=pr.sha, policy_version=POLICY_VERSION,
+        "pr.workflow", pr_id=pr.id, assessed_sha=pr.sha, policy_version=policy_version,
         max_risk=MAX_RISK, min_confidence=MIN_CONFIDENCE, simulate_merge=simulate_merge, sdk_retries=0,
     ) as record:
         for key, evidence in evidence_items(pr).items():

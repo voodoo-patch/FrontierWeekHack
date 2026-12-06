@@ -5,6 +5,7 @@ from typing import Literal
 
 
 POLICY_VERSION = "dependency-pilot-v2"
+LIVE_POLICY_VERSION = "dependency-pilot-v3"
 MAX_RISK = 0.30
 MIN_CONFIDENCE = 0.85
 ALLOWED_DEPENDENCIES = frozenset({"example-logger", "example-serializer"})
@@ -132,7 +133,7 @@ def contract_status(pr: PullRequest) -> Contract:
 def check_merge_evidence(
     pr: PullRequest, expected_sha: str, *, assessment: Assessment | None = None,
     allowed_paths: frozenset[str] = ALLOWED_PATHS, scope_reason: str | None = None,
-    evidence_gap: str | None = None,
+    evidence_gap: str | None = None, require_reviews: bool = True,
 ) -> Decision | None:
     if pr.sha != expected_sha or (assessment is not None and assessment.sha != expected_sha):
         return Decision("needs human review", "revision_changed")
@@ -158,6 +159,8 @@ def check_merge_evidence(
         return Decision("blocked", "paths_out_of_scope")
 
     statuses = evidence_statuses(pr)
+    if not require_reviews:
+        statuses = {key: statuses[key] for key in ("ci", "contract")}
     for key, status in statuses.items():
         if status == "fail":
             return Decision("blocked", f"{key}_fail")
@@ -174,10 +177,11 @@ def check_merge_evidence(
 def check_policy(
     pr: PullRequest, assessment: Assessment | None, expected_sha: str, *,
     allowed_paths: frozenset[str] = ALLOWED_PATHS, scope_reason: str | None = None,
-    evidence_gap: str | None = None,
+    evidence_gap: str | None = None, require_reviews: bool = True,
 ) -> Decision:
     blocker = check_merge_evidence(pr, expected_sha, assessment=assessment, allowed_paths=allowed_paths,
-                                   scope_reason=scope_reason, evidence_gap=evidence_gap)
+                                   scope_reason=scope_reason, evidence_gap=evidence_gap,
+                                   require_reviews=require_reviews)
     if blocker is not None:
         return blocker
     if assessment is None:

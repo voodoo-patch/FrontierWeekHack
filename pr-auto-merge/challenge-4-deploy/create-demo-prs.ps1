@@ -35,13 +35,22 @@ if ($remoteHeads.Count -ne 1) {
     throw 'One or more demo head branches already exist. Inspect or finish those PRs rather than overwriting them.'
 }
 $baseSha = ($baseEntry[0] -split "`t")[0]
-$callerPath = '.github/workflows/pr-intake-demo.yml'
-$caller = & gh api --hostname github.com "repos/$repo/contents/${callerPath}?ref=$baseSha" --jq '.content'
-if ($LASTEXITCODE -ne 0 -or -not $caller) { throw "Could not read $callerPath from the published demo base." }
-$workflow = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($caller -join '')))
-$pinned = "^[ \t]+uses:[ \t]+$([regex]::Escape($repo))/.github/workflows/pr-intake-reusable\.yml@[a-f0-9]{40}[ \t]*(?:#[^\r\n]*)?\r?$"
-if ($workflow -cnotmatch "(?m)$pinned") {
-    throw "Pin the reusable workflow to its reviewed commit SHA in $callerPath on $base first."
+$triggers = [ordered]@{
+    'pr-intake-demo.yml' = 'pull_request_target'
+    'pr-intake-approval.yml' = 'workflow_run'
+}
+$defaultBranch = & gh api --hostname github.com "repos/$repo" --jq '.default_branch'
+if ($LASTEXITCODE -ne 0 -or $defaultBranch -cne 'main') {
+    throw 'Could not verify main as the default branch.'
+}
+foreach ($entry in $triggers.GetEnumerator()) {
+    $path = ".github/workflows/$($entry.Key)"
+    $content = & gh api --hostname github.com "repos/$repo/contents/${path}?ref=main" --jq '.content'
+    if ($LASTEXITCODE -ne 0 -or -not $content) { throw "Publish $path on main first." }
+    $workflow = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($content -join '')))
+    if ($workflow -cnotmatch "(?m)^  $($entry.Value):[ \t]*\r?$") {
+        throw "Publish $path with its $($entry.Value) trigger on main first."
+    }
 }
 $canPush = & gh api --hostname github.com "repos/$repo" --jq '.permissions.push'
 if ($LASTEXITCODE -ne 0 -or $canPush -ne 'true') {
