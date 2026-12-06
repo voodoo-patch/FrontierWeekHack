@@ -22,4 +22,4 @@ jobs:
       github.repository == 'voodoo-patch/FrontierWeekHack' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       contains(fromJSON('["demo/pr-intake-minor-pass","demo/pr-intake-minor-contract-fail","demo/pr-intake-major-contract-fail"]'), github.head_ref)
-    uses: voodoo-patch/FrontierWeekHack/.github/workflows/pr-intake-reusable.yml@c64350968010e66485ecdd870ebb5041436
+    uses: voodoo-patch/FrontierWeekHack/.github/workflows/pr-intake-reusable.yml@c64350968010e66485ecdd870ebb50414368472e
