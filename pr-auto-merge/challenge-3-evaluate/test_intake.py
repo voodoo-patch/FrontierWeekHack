@@ -189,8 +189,15 @@ class IntakeTests(unittest.TestCase):
             resolve_source(gh, gh.trigger, gh.receipt, OLD_BASE)
         gh.jobs.pop()
         gh.checks[16]["id"] = 17
-        with self.assertRaisesRegex(ValueError, "published contract"):
+        with self.assertRaisesRegex(ValueError, "published contract.*mismatched id"):
             resolve_source(gh, gh.trigger, gh.receipt, OLD_BASE)
+
+    def test_resolver_accepts_github_generated_check_details_urls(self):
+        gh = MockGitHub("minor-contract-fail")
+        for check in gh.checks.values():
+            check["details_url"] = f"https://github.com/{DEMO_REPO}/runs/{check['id']}"
+        _, signals = resolve_source(gh, gh.trigger, gh.receipt, OLD_BASE)
+        self.assertEqual((signals["ci"].status, signals["contract"].status), ("pass", "fail"))
 
     def test_catalog_must_match_trusted_code_and_baseline(self):
         api = Mock()

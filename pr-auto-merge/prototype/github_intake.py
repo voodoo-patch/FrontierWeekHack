@@ -208,7 +208,6 @@ class CiReceipt(WireModel):
 def check_metadata(mode, run_id, attempt, base):
     return {
         "name": CHECK_NAMES[mode],
-        "details_url": f"https://github.com/{DEMO_REPO}/actions/runs/{run_id}/attempts/{attempt}",
         "external_id": f"frontierweek:{run_id}:{attempt}:{base}:{mode}",
     }
 
@@ -227,6 +226,7 @@ def publish_ci(github, event, *, run_id, attempt, workflow_sha, outcomes):
         conclusion, _ = outcomes[mode]
         response = github.repo("check-runs", method="POST", data={
             **check_metadata(mode, run_id, attempt, base), "head_sha": head,
+            "details_url": f"https://github.com/{DEMO_REPO}/actions/runs/{run_id}/attempts/{attempt}",
             "status": "completed", "conclusion": conclusion,
         })
         checks[mode] = PublishedCheck(id=response["id"], conclusion=conclusion)
@@ -259,12 +259,19 @@ def resolve_source(github, event, receipt, trusted_sha):
         if checks["total_count"] != 1 or len(checks["check_runs"]) != 1:
             raise ValueError(f"Cannot identify the latest published {mode} check on the PR head")
         row = checks["check_runs"][0]
-        metadata = check_metadata(mode, run_id, attempt, receipt.base)
-        if (row["id"] != published.id or row["head_sha"] != receipt.head
-                or row["status"] != "completed" or row["conclusion"] != published.conclusion
-                or (row.get("app") or {}).get("id") != CHECKS_APP_ID
-                or any(row.get(key) != value for key, value in metadata.items())):
-            raise ValueError(f"Cannot verify the published {mode} check on the PR head")
+        expected = {
+            **check_metadata(mode, run_id, attempt, receipt.base),
+            "id": published.id, "head_sha": receipt.head, "status": "completed",
+            "conclusion": published.conclusion,
+        }
+        mismatches = [field for field, value in expected.items() if row.get(field) != value]
+        if (row.get("app") or {}).get("id") != CHECKS_APP_ID:
+            mismatches.append("app.id")
+        if mismatches:
+            raise ValueError(
+                f"Cannot verify the published {mode} check on the PR head: "
+                f"mismatched {', '.join(mismatches)}"
+            )
         signals[mode] = Signal(id=str(published.id), source=f"actions:{run_id}:{attempt}:{mode}",
                                sha=receipt.head, status="pass" if published.conclusion == "success" else "fail")
     return context, signals

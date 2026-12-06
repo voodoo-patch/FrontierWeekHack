@@ -83,6 +83,8 @@ Remove `-WhatIf` to publish. The `pull_request_target.branches` filter matches t
 
 The CI workflow runs the vetted harness once from `main`, never executing PR code. A separate publishing job posts its two results on the exact PR head and writes a small results record. The approval workflow verifies the source run, attempt, published checks, and current PR head/base before passing those results to Foundry. Verified failures still reach the Risk Reviewer for explanation, but block approval and merge. Neither a PR-supplied artifact nor a green check name alone is accepted as evidence. If `main` changes between the two workflows, trigger a fresh CI run so both use the same workflow revision.
 
+After publishing a workflow fix to `main`, trigger a fresh CI run by reopening the demo PR. Rerunning an old approval run uses its original workflow revision.
+
 ### Enable live merging for the demo
 
 Check the blocked cases before merging the happy path: a merge advances the demo base and changes the baseline manifest. Set the **repository** Actions variable `PR_DEMO_AUTO_MERGE` to exactly `true` under **Settings → Secrets and variables → Actions → Variables**. Start a fresh PR check run or rerun **all jobs** of the eligible PR's current source run. The trusted workflow reuses a valid bot approval on that exact head. It calls GitHub's normal merge API only when the current head/base and evidence still match and GitHub reports the PR ready. Missing reviews, checks, or an out-of-date branch leave the PR open. GitHub's **Allow auto-merge** setting isn't needed.
