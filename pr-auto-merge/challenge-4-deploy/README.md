@@ -83,7 +83,18 @@ The smoke command calls the authenticated Invocations endpoint with bundled depe
 
 Remove `-WhatIf` to publish. The `pull_request_target.branches` filter matches the **target branch**; each scenario has its own allowlisted head and runs against the same isolated base. CI runs are grouped by PR number, so different PRs don't cancel each other.
 
-The CI workflow runs the vetted npm harness from `main` for dependency changes, never executing PR code. A separate publishing job posts both results on the exact PR head and writes a small receipt. The approval workflow verifies the source run, attempt, check type, published checks, and current PR head/base before passing those results to Foundry. Verified failures still reach the Risk Reviewer for explanation, but block approval and merge. Neither a PR-supplied artifact nor a green check name alone is accepted as evidence. If `main` changes between the two workflows, trigger a fresh CI run so both use the same workflow revision.
+The two workflows invoke separate Python modules. Updating the GitHub-side commands alone does not require redeploying a hosted agent that already runs the current policy.
+
+| Stage | Responsibility |
+|---|---|
+| `prototype.github_ci ci` / `contract` | Run the vetted npm harness from `main` for dependency changes, or verify Markdown-only scope without npm. The jobs never execute PR code. |
+| `prototype.github_evidence publish-ci` / `verify-source` / `resolve` | Publish both results on the exact PR head, then verify the source run, attempt, jobs, producer, published checks, check kind, and head/base. The CI artifact is a **receipt** with only run, check, check-kind, and revision metadata. |
+| `prototype.github_recommend` | Re-verify the receipt and build a bounded live **snapshot** with the verified diff, check signals, and current PR/review state. Send the snapshot to Foundry, not to CI artifact storage. Reject drift during assessment and emit a **recommendation** bound to the assessed head/base and snapshot digest, with a trace ID. |
+| `prototype.github_approve` / `prototype.github_merge` / `prototype.github_report` | Revalidate current eligibility before approval or merge. Merge also requires explicit opt-in, confirmed bot approval, and GitHub readiness. Only the reporter upserts the bot comment with the observed outcomes and evidence references. |
+
+Verified failures still reach the Risk Reviewer for explanation, but block approval and merge. Foundry's classifier, risk reviewer, and Python policy cannot write to GitHub. Neither a PR-supplied artifact nor a green check name alone is accepted as evidence. If `main` changes between the two workflows, trigger a fresh CI run so both use the same workflow revision.
+
+**Production extension point (not implemented):** Replace the synthetic check runner and publisher with an evidence adapter that reads results from configured existing CI producers. Verify each required context by its trusted workflow/job or GitHub App identity and current completed run/attempt, and bind the result to the exact PR head and applicable base. If a producer tests a synthetic merge commit, verify that it represents the same head and base. Reject stale, missing, ambiguous, or producer-mismatched results instead of trusting labels or rerunning the checks. Feed the verified signals into the live snapshot before assessing and use the same evidence revalidation before any write-back.
 
 ### Add the Markdown-only demo
 

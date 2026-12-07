@@ -2,7 +2,7 @@ import argparse
 import json
 from pathlib import Path
 
-from .github_intake import LOCK, MANIFEST, ROOT, changed_dependency
+from .demo_dependency import LOCK, MANIFEST, ROOT, changed_dependency
 from .fixtures import DOCS_PATH, DOCS_PROSE, load_cases
 
 

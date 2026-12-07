@@ -41,7 +41,7 @@ jobs:
       - &install
         run: python -m pip install 'pydantic>=2.0,<3'
       - id: test
-        run: python -m prototype.github_intake ci
+        run: python -m prototype.github_ci ci
         env: &github-token
           GH_TOKEN: ${{ github.token }}
 
@@ -60,7 +60,7 @@ jobs:
       - *python
       - *install
       - id: test
-        run: python -m prototype.github_intake contract
+        run: python -m prototype.github_ci contract
         env: *github-token
 
   publish:
@@ -76,7 +76,7 @@ jobs:
       - *checkout
       - *python
       - *install
-      - run: python -m prototype.github_intake publish-ci
+      - run: python -m prototype.github_evidence publish-ci
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RESULT: ${{ needs.ci.result }}

@@ -3,8 +3,9 @@ import base64
 import json
 import os
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
@@ -13,15 +14,21 @@ from unittest.mock import Mock, patch
 from pydantic import ValidationError
 from starlette.testclient import TestClient
 
+from prototype import github_approve, github_ci, github_evidence, github_merge, github_recommend, github_report
 from prototype.agents import LocalAgents, reviewer_input
 from prototype.demo_case import update
+from prototype.demo_dependency import LOCK, MANIFEST, ROOT, changed_dependency
 from prototype.fixtures import load_cases
-from prototype.github_intake import (
-    BOT_ID, BOT_LOGIN, CHECKS_APP_ID, CHECK_NAMES, CI_JOB_NAMES, COMMENT_MARKER, DEMO_REPO_ID, LOCK,
-    MANIFEST, REQUIRED_CHECKS, ROOT, SOURCE_PATH, CiReceipt, PublishedCheck, Recommendation, approve_pr, changed_dependency,
-    check_metadata, evidence_digest, main, merge_pr, publish_ci, report_pr, resolve_source, snapshot, verify_catalog,
-    verify_required_checks,
+from prototype.github_api import APPROVAL_WORKFLOW, BOT_ID, BOT_LOGIN, SOURCE_PATH
+from prototype.github_approve import REQUIRED_CHECKS, approve_pr, verify_required_checks
+from prototype.github_ci import verify_catalog
+from prototype.github_decision import Recommendation, evidence_digest
+from prototype.github_evidence import (
+    CHECKS_APP_ID, CHECK_NAMES, CI_JOB_NAMES, DEMO_REPO_ID, CiReceipt, PublishedCheck, check_metadata, publish_ci,
+    resolve_source, snapshot,
 )
+from prototype.github_merge import merge_pr
+from prototype.github_report import COMMENT_MARKER, report_pr
 from prototype.hosting import create_host
 from prototype.policy import LIVE_POLICY_VERSION
 from prototype.snapshot import DEMO_BASE, DEMO_REPO, DemoSnapshot
@@ -30,6 +37,23 @@ from prototype.workflow import assess_snapshot
 
 HEAD, BASE, OLD_BASE, PREVIOUS = (digit * 40 for digit in "1234")
 BOT = {"login": BOT_LOGIN, "id": BOT_ID}
+
+
+def actions_env(folder, github, *, source=False):
+    event = folder / ("pull_request_target.json" if source else "workflow_run.json")
+    event.write_text(json.dumps(github.event if source else github.trigger), encoding="utf-8")
+    workflow = SOURCE_PATH if source else f".github/workflows/{APPROVAL_WORKFLOW}"
+    return {
+        "GITHUB_EVENT_PATH": str(event), "GITHUB_EVENT_NAME": event.stem, "GITHUB_WORKFLOW_SHA": OLD_BASE,
+        "GITHUB_WORKFLOW_REF": f"{DEMO_REPO}/{workflow}@refs/heads/main", "GITHUB_RUN_ID": "11" if source else "12",
+        "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(folder / "output"),
+        "GITHUB_STEP_SUMMARY": str(folder / "summary"), "RUNNER_TEMP": str(folder), "GH_TOKEN": "test-only",
+    }
+
+
+def run_command(module, *args):
+    with patch("sys.argv", [module.__name__, *args]):
+        return module.main()
 
 
 class MockGitHub:
@@ -225,18 +249,18 @@ class MarkdownTests(unittest.TestCase):
                 "GITHUB_WORKFLOW_SHA": OLD_BASE, "GITHUB_WORKFLOW_REF": f"{DEMO_REPO}/{SOURCE_PATH}@refs/heads/main",
                 "GITHUB_RUN_ID": "11", "GITHUB_RUN_ATTEMPT": "1", "GH_TOKEN": "test-only",
             }
-            with (patch.dict(os.environ, env), patch("prototype.github_intake.GitHub", return_value=github),
-                  patch("prototype.github_intake.local_oid", return_value=OLD_BASE),
-                  patch("prototype.github_intake.verify_catalog") as catalog,
-                  patch("prototype.github_intake.subprocess.run") as node,
-                  patch("prototype.github_intake.write_outputs") as outputs):
+            with (patch.dict(os.environ, env), patch("prototype.github_api.GitHub", return_value=github),
+                  patch("prototype.github_api.local_oid", return_value=OLD_BASE),
+                  patch("prototype.github_ci.verify_catalog") as catalog,
+                  patch("prototype.github_ci.subprocess.run") as node,
+                  patch("prototype.github_ci.write_outputs") as outputs):
                 for mode in ("ci", "contract"):
-                    with patch("sys.argv", ["github_intake", mode]):
-                        self.assertEqual(main(), 0)
+                    with patch("sys.argv", ["github_ci", mode]):
+                        self.assertEqual(github_ci.main(), 0)
                         outputs.assert_called_with(tested_head=f"{HEAD}:{BASE}:markdown")
                 github.rows[0]["status"] = "removed"
-                with patch("sys.argv", ["github_intake", "contract"]):
-                    self.assertEqual(main(), 1)
+                with patch("sys.argv", ["github_ci", "contract"]):
+                    self.assertEqual(github_ci.main(), 1)
                     outputs.assert_called_with(tested_head=f"{HEAD}:{BASE}:markdown")
                 catalog.assert_not_called()
                 node.assert_not_called()
@@ -421,11 +445,30 @@ class IntakeTests(unittest.TestCase):
             {"name": "test.cjs", "type": "file", "sha": BASE},
             {"name": "vendor", "type": "dir", "sha": PREVIOUS},
         ]
-        with patch("prototype.github_intake.local_oid", side_effect=[BASE, HEAD, PREVIOUS]):
+        with patch("prototype.github_ci.local_oid", side_effect=[BASE, HEAD, PREVIOUS]):
             verify_catalog(api, OLD_BASE)
-        with patch("prototype.github_intake.local_oid", side_effect=[BASE, OLD_BASE]):
+        with patch("prototype.github_ci.local_oid", side_effect=[BASE, OLD_BASE]):
             with self.assertRaisesRegex(ValueError, "differ at package.json"):
                 verify_catalog(api, OLD_BASE)
+
+    def test_npm_commands_run_the_trusted_harness_and_emit_failed_contract_revision(self):
+        github = MockGitHub("minor-contract-fail")
+        case = load_cases()["minor-contract-fail"]
+        harness = ROOT / Path(MANIFEST).with_name("test.cjs")
+        with TemporaryDirectory() as folder:
+            folder = Path(folder)
+            with (patch.dict(os.environ, actions_env(folder, github, source=True)),
+                  patch("prototype.github_api.GitHub", return_value=github),
+                  patch("prototype.github_api.local_oid", return_value=OLD_BASE),
+                  patch.object(github_ci, "verify_catalog") as catalog,
+                  patch.object(github_ci.subprocess, "run") as node):
+                for mode, status in (("ci", 0), ("contract", 1)):
+                    node.return_value.returncode = status
+                    self.assertEqual(run_command(github_ci, mode), status)
+                    catalog.assert_called_with(github, BASE)
+                    node.assert_called_with(["node", str(harness), mode, case.dependency, case.after], check=False)
+                self.assertEqual((folder / "output").read_text(encoding="utf-8").splitlines(),
+                                 [f"tested_head={HEAD}:{BASE}"] * 2)
 
     def test_failed_contract_is_still_given_to_the_risk_reviewer(self):
         agents = LocalAgents()
@@ -506,9 +549,10 @@ class WritebackTests(unittest.TestCase):
         self.client.repo.side_effect = self.github_api
         self.comments = []
         self.writes = []
-        self.client.list.side_effect = lambda path: (
-            (self.comments.copy(), True) if path == "issues/7/comments" else github.list(path)
+        self.client.list.side_effect = lambda path, key=None: (
+            (self.comments.copy(), True) if path == "issues/7/comments" else github.list(path, key)
         )
+        self.client.file.side_effect = github.file
         self.state = {"headRefOid": HEAD, "baseRefOid": BASE, "mergeable": "MERGEABLE",
                       "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED"}
         self.required_contexts = {
@@ -522,16 +566,22 @@ class WritebackTests(unittest.TestCase):
             "potentialMergeCommit": None,
         }
         self.rules = []
-        self.client.request.side_effect = lambda path, *, data: {"data": {"repository": {"pullRequest": (
-            self.required_checks if data["query"] == REQUIRED_CHECKS else self.state
-        )}}}
+        def graphql(path, *, data):
+            if data["query"] == github_evidence.REVIEW_THREADS:
+                return github.request(path, data=data)
+            state = self.required_checks if data["query"] == REQUIRED_CHECKS else self.state
+            return {"data": {"repository": {"pullRequest": state}}}
 
-    def github_api(self, path, *, method=None, data=None):
-        if path == "pulls/7" and method is None:
-            return self.github.pr
-        if path == "rules/branches/demo%2Fpr-intake-base" and method is None:
-            return self.rules
+        self.client.request.side_effect = graphql
+
+    def github_api(self, path, *, method=None, data=None, query=None):
+        if method is None:
+            if path == "rules/branches/demo%2Fpr-intake-base":
+                return self.rules
+            return self.github.repo(path, query=query)
         self.writes.append((path, method, data))
+        if path == "check-runs" and method == "POST":
+            return next(check for check in self.github.checks.values() if check["name"] == data["name"])
         if path == "pulls/7/reviews" and method == "POST":
             review = {"id": 37, "user": BOT, "state": "APPROVED", "commit_id": data["commit_id"]}
             self.github.reviews.append(review)
@@ -550,7 +600,141 @@ class WritebackTests(unittest.TestCase):
     def approve(self):
         return approve_pr(self.client, self.github.event, self.decision, refresh=self.github.collect)
 
-    @patch("prototype.github_intake.time.sleep")
+    def test_receipt_to_recommendation_and_write_commands_preserve_all_demo_cases(self):
+        for case, kind, outcome, contract in [
+            ("minor-pass", "npm", "eligible", "pass"),
+            ("docs-only", "markdown", "eligible", "not_applicable"),
+            ("minor-contract-fail", "npm", "blocked", "fail"),
+            ("minor-compat-risk", "npm", "needs human review", "pass"),
+        ]:
+            with self.subTest(case=case), TemporaryDirectory() as folder:
+                folder = Path(folder)
+                github = MockMarkdownGitHub() if kind == "markdown" else MockGitHub(case)
+                self.configure(github)
+                agents = LocalAgents()
+                with (patch("prototype.github_api.GitHub", return_value=self.client),
+                      patch("prototype.github_api.local_oid", return_value=OLD_BASE),
+                      patch.object(agents, "assess", wraps=agents.assess) as review,
+                      patch.object(github_recommend, "invoke", side_effect=lambda snap: asyncio.run(
+                          assess_snapshot(snap.to_snapshot(), agents))) as invoke):
+                    tested_head = f"{HEAD}:{BASE}" + (":markdown" if kind == "markdown" else "")
+                    with patch.dict(os.environ, {
+                        **actions_env(folder, github, source=True), "CI_RESULT": "success", "CI_HEAD": tested_head,
+                        "CONTRACT_RESULT": github.receipt.contract.conclusion, "CONTRACT_HEAD": tested_head,
+                    }):
+                        self.assertEqual(run_command(github_evidence, "publish-ci"), 0)
+                    artifact = folder / "pr-demo-ci" / "receipt.json"
+                    self.assertEqual(json.loads(artifact.read_text(encoding="utf-8")),
+                                     github.receipt.model_dump())
+                    self.assertEqual([path for path, _, _ in self.writes], ["check-runs", "check-runs"])
+                    self.writes.clear()
+
+                    def outputs():
+                        return dict(line.split("=", 1) for line in
+                                    (folder / "output").read_text(encoding="utf-8").splitlines())
+
+                    with patch.dict(os.environ, {**actions_env(folder, github), "PR_DEMO_AUTO_MERGE": "false"}):
+                        self.assertEqual(run_command(github_evidence, "verify-source"), 0)
+                        self.assertEqual(outputs(), {"run_id": "11", "attempt": "1"})
+                        self.assertEqual(run_command(github_evidence, "resolve"), 0)
+                        receipt = outputs()["receipt"]
+                        with patch.dict(os.environ, {"CI_RECEIPT": receipt}):
+                            self.assertEqual(run_command(github_recommend), 0)
+                            assessed = invoke.call_args.args[0]
+                            self.assertEqual(assessed.event, "workflow_run")
+                            self.assertEqual(assessed.contract.status, "fail" if contract == "fail" else "pass")
+                            self.assertEqual(review.call_args.args[0].live, assessed)
+                            decision = Recommendation.model_validate_json(outputs()["decision"])
+                            self.assertEqual((decision.policy_outcome, decision.contract_check), (outcome, contract))
+                            self.assertEqual(decision.evidence_digest, evidence_digest(assessed))
+                            self.assertEqual(outputs()["merge_enabled"], "false")
+                            self.assertIn(decision.trace_id, (folder / "summary").read_text(encoding="utf-8"))
+                            self.assertFalse(self.writes)
+
+                            with patch.dict(os.environ, {"PR_RECOMMENDATION": outputs()["decision"]}):
+                                merge_result, waiting = "skipped", ""
+                                if outcome == "eligible":
+                                    self.assertEqual(run_command(github_approve), 0)
+                                    self.assertEqual(self.writes, [
+                                        ("pulls/7/reviews", "POST", {"event": "APPROVE", "commit_id": HEAD}),
+                                    ])
+                                    with patch.dict(os.environ, {"PR_REVIEW_ID": outputs()["review_id"]}):
+                                        self.assert_cli_error(github_merge, "without explicit opt-in")
+                                        with patch.dict(os.environ, {"PR_DEMO_AUTO_MERGE": "true"}):
+                                            with patch.dict(github.checks[github.receipt.ci.id], {"head_sha": PREVIOUS}):
+                                                self.assert_cli_error(github_approve, "mismatched head_sha")
+                                                self.assert_cli_error(github_merge, "mismatched head_sha")
+                                            self.state["mergeStateStatus"] = "BEHIND"
+                                            self.assertEqual(run_command(github_merge), 0)
+                                            self.assertEqual(outputs()["merged_sha"], "")
+                                            waiting = outputs()["waiting"]
+                                            self.assertEqual(waiting, "out_of_date")
+                                            merge_result = "success"
+                                    self.assertEqual(len(self.writes), 1)
+                                else:
+                                    self.assert_cli_error(github_approve, "requires a successful")
+                                    with patch.dict(os.environ, {"PR_DEMO_AUTO_MERGE": "true", "PR_REVIEW_ID": "37"}):
+                                        self.assert_cli_error(github_merge, "requires a successful")
+                                    self.assertFalse(self.writes)
+                                self.writes.clear()
+                                with patch.dict(os.environ, {
+                                    "PR_REVIEW_ID": outputs().get("review_id", ""), "PR_MERGE_RESULT": merge_result,
+                                    "PR_MERGE_SHA": "", "PR_MERGE_WAITING": waiting,
+                                }):
+                                    self.assertEqual(run_command(github_report), 0)
+                                self.assertEqual([(path, method) for path, method, _ in self.writes],
+                                                 [("issues/7/comments", "POST")])
+
+    def assert_cli_error(self, module, phrase, *args):
+        stderr = StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as thrown:
+            run_command(module, *args)
+        self.assertEqual(thrown.exception.code, 1)
+        self.assertIn(phrase, stderr.getvalue())
+
+    def test_all_entrypoints_reject_an_untrusted_startup_before_loading_the_client(self):
+        for module, args, source in [
+            (github_ci, ("ci",), True), (github_ci, ("contract",), True),
+            (github_evidence, ("publish-ci",), True), (github_evidence, ("verify-source",), False),
+            (github_evidence, ("resolve",), False), (github_recommend, (), False),
+            (github_approve, (), False), (github_merge, (), False), (github_report, (), False),
+        ]:
+            with self.subTest(module=module.__name__, args=args), TemporaryDirectory() as folder:
+                env = actions_env(Path(folder), self.github, source=source)
+                for override, checkout in [
+                    ({"GITHUB_EVENT_NAME": "pull_request"}, OLD_BASE),
+                    ({"GITHUB_WORKFLOW_REF": env["GITHUB_WORKFLOW_REF"].replace("heads/main", "pull/7/merge")}, OLD_BASE),
+                    ({}, PREVIOUS),
+                ]:
+                    with (patch.dict(os.environ, {**env, **override}), patch("prototype.github_api.GitHub") as client,
+                          patch("prototype.github_api.local_oid", return_value=checkout)):
+                        self.assert_cli_error(module, "default-branch workflow revision", *args)
+                        client.assert_not_called()
+
+    def test_recommendation_emits_nothing_for_a_mismatched_receipt_or_post_invocation_drift(self):
+        def invoke(snap):
+            self.github.reviews.append({"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": HEAD})
+            return asyncio.run(assess_snapshot(snap.to_snapshot(), LocalAgents()))
+
+        with TemporaryDirectory() as folder:
+            folder = Path(folder)
+            receipt = self.github.receipt
+            with (patch.dict(os.environ, actions_env(folder, self.github)),
+                  patch("prototype.github_api.GitHub", return_value=self.client),
+                  patch("prototype.github_api.local_oid", return_value=OLD_BASE),
+                  patch.object(github_recommend, "invoke", side_effect=invoke) as foundry):
+                stale = receipt.model_copy(update={"head": PREVIOUS})
+                with patch.dict(os.environ, {"CI_RECEIPT": stale.model_dump_json()}):
+                    self.assert_cli_error(github_recommend, "head changed")
+                foundry.assert_not_called()
+                with patch.dict(os.environ, {"CI_RECEIPT": receipt.model_dump_json()}):
+                    self.assert_cli_error(github_recommend, "evidence changed during assessment")
+                foundry.assert_called_once()
+                self.assertFalse((folder / "output").exists())
+                self.assertFalse((folder / "summary").exists())
+                self.assertFalse(self.writes)
+
+    @patch("prototype.github_merge.time.sleep")
     def test_docs_approval_is_revision_bound_and_does_not_imply_merge_readiness(self, _sleep):
         self.configure(MockMarkdownGitHub())
         for update in ({"check_kind": "npm", "contract_check": "pass"}, {"evidence_digest": "0" * 64}):
@@ -636,7 +820,7 @@ class WritebackTests(unittest.TestCase):
         self.assertEqual((merged, waiting), (PREVIOUS, None))
         self.assertEqual(self.writes[-1], ("pulls/7/merge", "PUT", {"sha": HEAD}))
 
-    @patch("prototype.github_intake.time.sleep")
+    @patch("prototype.github_merge.time.sleep")
     def test_evaluated_git_hub_blockers_never_send_a_merge_request(self, _sleep):
         review_id = self.approve()
         for status, review, reason in [

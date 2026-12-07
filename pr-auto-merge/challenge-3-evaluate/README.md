@@ -6,7 +6,9 @@ From `pr-auto-merge`, run the deterministic release gate:
 python -m unittest discover -s challenge-3-evaluate -v
 ```
 
-The suite covers revision-bound GitHub intake, invalid handoffs, the exact policy thresholds, and opt-in fixture simulation. Markdown tests verify exact Git tree scope, separate check provenance from npm, and confirm that a bot approval does not imply GitHub merge readiness. A favorable assessment cannot override a policy blocker. Local stand-ins do not measure model quality.
+The suite covers revision-bound GitHub intake, invalid handoffs, the exact policy thresholds, and opt-in fixture simulation. The mocked Actions commands pass a CI receipt containing only run, check, and revision metadata; recommendation re-verifies it, builds a bounded live snapshot, and refuses to emit a decision if the snapshot changes during assessment.
+
+Both the routine npm update and the verified Markdown change can earn an exact-head approval. The failing npm contract still reaches the Risk Reviewer but blocks approval; green checks with unresolved optional-null compatibility require human review. Neither stale evidence nor a favorable assessment can override a blocker, and a bot approval does not imply GitHub merge readiness. These checks use local stand-ins and do not perform live GitHub writes or measure model quality.
 
 ## Evaluate both agents in Foundry
 
