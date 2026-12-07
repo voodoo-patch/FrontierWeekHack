@@ -40,7 +40,7 @@ jobs:
       - &install
         run: python -m pip install 'pydantic>=2.0,<3'
       - id: source
-        run: python -m prototype.github_intake verify-source
+        run: python -m prototype.github_evidence verify-source
         env:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
@@ -50,7 +50,7 @@ jobs:
           path: ${{ runner.temp }}/pr-demo-ci
           github-token: ${{ github.token }}
       - id: evidence
-        run: python -m prototype.github_intake resolve
+        run: python -m prototype.github_evidence resolve
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -92,7 +92,7 @@ jobs:
           audience: api://AzureADTokenExchange
           allow-no-subscriptions: true
       - id: assess
-        run: python -m prototype.github_intake recommend
+        run: python -m prototype.github_recommend
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RECEIPT: ${{ needs.resolve.outputs.receipt }}
@@ -120,7 +120,7 @@ jobs:
       - *python
       - *install
       - id: review
-        run: python -m prototype.github_intake approve
+        run: python -m prototype.github_approve
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RECEIPT: ${{ needs.resolve.outputs.receipt }}
@@ -147,7 +147,7 @@ jobs:
       - *python
       - *install
       - id: merge
-        run: python -m prototype.github_intake merge
+        run: python -m prototype.github_merge
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RECEIPT: ${{ needs.resolve.outputs.receipt }}
@@ -171,7 +171,7 @@ jobs:
       - *checkout
       - *python
       - *install
-      - run: python -m prototype.github_intake report
+      - run: python -m prototype.github_report
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RECEIPT: ${{ needs.resolve.outputs.receipt }}
