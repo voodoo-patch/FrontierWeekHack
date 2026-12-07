@@ -1,6 +1,6 @@
 # Challenge 1: Build the agents
 
-The Python implementation is in [`prototype/agents.py`](../prototype/agents.py). The shared policy is in [`prototype/policy.py`](../prototype/policy.py). This challenge's [`pr_cases.json`](pr_cases.json) contains synthetic candidate updates, and the fixture loader runs a contract assertion against the serialized `customerId` field.
+The Python implementation is in [`prototype/agents.py`](../prototype/agents.py). The shared policy is in [`prototype/policy.py`](../prototype/policy.py). This challenge's [`pr_cases.json`](pr_cases.json) contains synthetic candidate updates, and the fixture loader runs a contract assertion against the serialized `customerId` field. The `minor-compat-risk` fixture passes that assertion. Its trusted release note tells the Risk Reviewer that `displayName: null` becomes an omitted field, a behavior the contract does not exercise.
 
 1. The **Change Classifier** receives changed paths, bounded excerpts and verified change facts. It returns a change category, dependency version subtype where known, exact SHA, file evidence IDs, and unknowns.
 2. Python validates the classifier's SHA, evidence references, and agreement with verified facts before handing the result to the **Risk Reviewer**. The reviewer sees the original snapshot, classification, and revision-bound checks and reviews. It returns risk, confidence, contract status, check/review evidence IDs, and uncertainty. It can flag disagreement instead of trusting the classifier's label.

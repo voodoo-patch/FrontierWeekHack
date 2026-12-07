@@ -2,8 +2,8 @@ import argparse
 import json
 from pathlib import Path
 
-from .github_intake import LOCK, MANIFEST, ROOT, changed_dependency
-from .fixtures import load_cases
+from .demo_dependency import LOCK, MANIFEST, ROOT, changed_dependency
+from .fixtures import DOCS_PATH, DOCS_PROSE, load_cases
 
 
 def update(case, manifest, lock):
@@ -24,17 +24,27 @@ def update(case, manifest, lock):
 
 def main():
     cases = load_cases()
-    parser = argparse.ArgumentParser(description="Prepare one synthetic npm update on its demo head branch.")
-    parser.add_argument("case", choices=cases)
+    parser = argparse.ArgumentParser(description="Prepare one synthetic change on its demo head branch.")
+    parser.add_argument("case", choices=(*cases, "docs-only"))
     parser.add_argument("--files-root", type=Path, default=ROOT)
     args = parser.parse_args()
-    paths = [args.files_root / name for name in (MANIFEST, LOCK)]
     try:
+        if args.case == "docs-only":
+            path = args.files_root / DOCS_PATH
+            original = path.read_bytes()
+            text = original.decode("utf-8")
+            if DOCS_PROSE in text:
+                raise ValueError("The demo prose already exists in the base file")
+            newline = b"\r\n" if b"\r\n" in original else b"\n"
+            tail = newline if original.endswith(newline) else newline * 2
+            path.write_bytes(original + tail + DOCS_PROSE.encode("utf-8") + newline)
+            return
+        paths = [args.files_root / name for name in (MANIFEST, LOCK)]
         docs = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
         updated = update(cases[args.case], *docs)
         for path, doc in zip(paths, updated):
             path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    except (ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError) as exc:
         parser.exit(1, f"Could not prepare case: {exc}\n")
 
 

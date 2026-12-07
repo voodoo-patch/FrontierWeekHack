@@ -4,65 +4,131 @@
 
 ## Business problem and users
 
-Dependency upgrades can wait for manual review even after all required checks pass. This workflow helps repository maintainers and code owners tell routine upgrades from changes that need attention. A minor or patch version bump makes a PR a candidate, not a safe change.
-
-The pilot uses synthetic changes. GitHub Actions records the decision in the job summary and maintains one recommendation comment per demo PR. Eligible live PRs can receive an ordinary Actions bot approval without waiting for a human. Real merging is off by default and can be opted in only for the isolated demo base. Bundled fixtures use a separate in-memory merge simulation.
+Routine dependency upgrades and docs edits can wait for manual review even when checks pass. This pilot helps maintainers and code owners distinguish low-risk changes from those that need attention. A small diff or a minor version bump makes a PR a candidate, not a safe change.
 
 ## Design and handoff
 
-```text
-GitHub PR event or bundled fixture
-                 |
-       Deterministic intake
-                 |
-       Revision-bound PR snapshot
-                 |
-        Change Classifier
-                 |
-      Python validates the handoff
-                 |
-        Risk Reviewer <--- Original PR snapshot
-                 |
-       Deterministic policy decision
-                 |
-   Actions review, comment, optional merge / fixture simulation
+![GitHub sends an evidence snapshot to Foundry, where two agents assess it and Python checks eligibility. GitHub uses the verdict for automated approval and opt-in auto-merge on eligible PRs, and reports the verdict in a PR comment.](submission-workflow.svg)
+
+<details>
+<summary>Diagram source</summary>
+
+```mermaid
+---
+config:
+  theme: base
+  look: classic
+  themeVariables:
+    fontFamily: "Trebuchet MS, Verdana, sans-serif"
+    fontSize: "18px"
+    darkMode: true
+    background: "#0D1117"
+    primaryColor: "#1B2028"
+    primaryTextColor: "#C9D1D9"
+    primaryBorderColor: "#3D444C"
+    textColor: "#C9D1D9"
+    lineColor: "#8B949D"
+    edgeLabelBackground: "#0D1117"
+  htmlLabels: false
+  themeCSS: |
+    text { font-family: "Trebuchet MS", Verdana, sans-serif; }
+    .cluster > rect { rx: 17px; filter: none !important; }
+    .node > rect { rx: 10px; filter: none !important; }
+    .cluster-label tspan { font-weight: 600; }
+    .edgeLabel rect.background { fill: #0D1117 !important; opacity: 1 !important; }
+    .icon-shape .label rect.background { fill: none !important; }
+    .icon-shape .icon-shape2 > path { stroke: none !important; fill: none !important; }
+    .icon-shape > g:last-of-type { color: #959CBB !important; }
+  flowchart:
+    curve: linear
+    nodeSpacing: 16
+    rankSpacing: 24
+    padding: 12
+---
+%% To regenerate, copy this block (without fences) to a temporary submission-workflow.mmd.
+%% Render with Mermaid CLI and @iconify-json/lucide (Lucide, ISC).
+%% mmdc -i submission-workflow.mmd -o workflow-raw.svg -b "#0D1117" -I pr-submission-workflow --no-font-embed --iconPacks @iconify-json/lucide
+%% The PDF-ready SVG uses the same flow with a fixed layout and inline icons.
+flowchart LR
+    accTitle: Pull request recommendation flow
+    accDescr: GitHub Actions builds an evidence snapshot with the diff, version changes, CI and contract checks, and PR and review state. In Microsoft Foundry, the Change Classifier identifies what changed and the Risk Reviewer assesses what could break. The Python workflow calls check_policy() to decide eligibility. GitHub can approve eligible pull requests and auto-merge them when enabled. A separate PR comment reports the verdict.
+
+    subgraph intake["GitHub"]
+        direction LR
+        pr@{ icon: "lucide:git-pull-request", h: 24, pos: "b", label: "Pull request" }
+        evidence@{ icon: "lucide:shield-check", h: 24, pos: "b", label: "Evidence snapshot<br/>Diff &amp; version changes<br/>CI &amp; contract checks<br/>PR &amp; review state" }
+        pr --> evidence
+    end
+
+    subgraph foundry["Microsoft Foundry"]
+        direction LR
+        classify@{ icon: "lucide:file-diff", h: 24, pos: "b", label: "Change Classifier<br/>What changed?" }
+        review@{ icon: "lucide:scan-search", h: 24, pos: "b", label: "Risk Reviewer<br/>What could break?" }
+        policy["Check Policy"]
+        classify --> review --> policy
+    end
+
+    subgraph writeback["GitHub"]
+        direction TB
+        approve@{ icon: "lucide:circle-check-big", h: 24, pos: "b", label: "Approval" }
+        merge@{ icon: "lucide:git-merge", h: 24, pos: "b", label: "Opt-in merge" }
+        report@{ icon: "lucide:message-square", h: 24, pos: "b", label: "PR comment" }
+        approve ~~~ merge ~~~ report
+    end
+
+    evidence --> classify
+    policy --> writeback
+
+    style intake fill:#161B22,stroke:#3D444C,color:#C9D1D9
+    style foundry fill:#161B22,stroke:#2A81F2,stroke-width:2px,color:#C9D1D9
+    style writeback fill:#161B22,stroke:#3D444C,color:#C9D1D9
+    style approve stroke:#3FB950
+    style merge stroke:#A371F7
 ```
 
-| Agent | Evidence it uses | Distinct responsibility |
-|---|---|---|
-| **Change Classifier** | Changed paths, bounded diff excerpts, and verified change facts | Identifies what changed: dependency update, documentation, pipeline, mixed, or unknown. Returns the subtype, exact SHA, and evidence references. |
-| **Risk Reviewer** | Validated classification and the original snapshot, including revision-bound contract checks, CI, and reviews | Assesses impact, risk, confidence, and what the evidence does not establish. It can flag a disagreement with the classification. |
+</details>
 
-**Why two agents?** The tasks are distinct, and the risk judgment depends on what changed. Two calls let Python validate the classification *before* risk review: the SHA and cited evidence must match, and observable contradictions stop the handoff. For example, a CI workflow edit cannot pass as `docs_only`. The reviewer still sees the original evidence rather than treating the classifier's label as fact. Separate evaluations help distinguish a classification error from poor risk judgment; a deliberately incorrect handoff tests whether the reviewer challenges it. The tradeoff is an extra call, with more cost and latency, not a guarantee of higher accuracy.
+GitHub Actions publishes demo check results on the PR head. The **CI receipt** records where those results came from: the workflow run, attempt, revisions, and check IDs. Trusted intake verifies the receipt against GitHub and assembles a separate **evidence snapshot** with the diff, dependency versions and a vetted release note when applicable, check results, and current PR and review state. The read-only assessment job sends that snapshot, not the receipt, to the hosted workflow in Microsoft Foundry.
 
-**Why not a Merge Decision Agent?** The earlier agent called `check_merge_policy` and could veto eligibility, but it added no verified evidence. Python now implements that decision directly. A material unknown or disagreement can route to human review without giving a model a discretionary merge decision. Both agents return structured findings, not instructions to execute.
+The **Change Classifier** identifies what changed and cites the exact revision and files. Python validates that handoff before the **Risk Reviewer** assesses contract impact, risk, confidence, and unknowns. The second call adds cost and latency but lets us evaluate the two judgments separately. Both agents receive structured inputs and have no callable tools. The workflow calls `check_policy()` directly to apply the eligibility rules, and Foundry returns a recommendation without writing to GitHub. When enabled, traces go to Application Insights.
 
 ## Intake, eligibility, and safety
 
-The CI workflow on `main` compares the merge base to the exact PR head and runs the reviewed fixture code once. It publishes CI and contract results on that head. A separate workflow on `main` verifies the source run, both results, and the tested revisions before calling Foundry; it doesn't rerun the checks. The Risk Reviewer sees verified failures as well as passes. The workflow rechecks fresh evidence before acting, and PR content is data, not instructions.
+The pilot accepts a verified, allowlisted minor or patch npm upgrade or ordinary Markdown on the dedicated demo head. Its synthetic checks do not replace ordinary repository CI. PR content is treated as data and never executed. Check evidence must match the revision and change type; missing, stale, or ambiguous evidence cannot qualify. Drafts, conflicts, protected paths, and blocking reviews remain disqualifiers. A passing npm contract covers only the tested behavior. For Markdown, the same check name reports verified docs scope: npm is not applicable and is not run.
 
-The pilot requires one verified, allowlisted minor or patch upgrade under the trusted npm demo verifier; recognizing another change type cannot grant eligibility. CI and contract evidence must match the assessed revision. Missing, stale, or ambiguous evidence cannot pass. Drafts, conflicts, protected paths, and blocking reviews remain disqualifiers. The bot cannot approve a PR it authored. A passing contract test means only that the tested behavior did not regress; it does not prove that the entire API is unchanged.
+Policy eligibility is not GitHub merge readiness. Separate GitHub Actions jobs approve the assessed head, optionally merge it, and post a recommendation comment. The comment can report a verdict even when approval or merge is skipped. The merge job requires `PR_DEMO_AUTO_MERGE=true` and confirmed bot approval of that head. GitHub still enforces required checks and reviews: the bot cannot approve its own PR, and its approval does not count as CODEOWNERS approval.
 
-An `eligible` verdict permits an ordinary Actions bot approval on the exact head, with no approval flag. Only the merge job has contents write access. When `PR_DEMO_AUTO_MERGE=true`, it rechecks the revisions and evidence and proceeds only if GitHub confirms the PR is ready. The bot does not bypass required checks, code owners, or other reviewers. No GitHub App or signing key is used. The Azure-authenticated job has GitHub read access only; its Azure credential binds to the immutable `main` ref and grants access only to the dedicated hosted agent. Fixture simulation remains separate and rechecks the exact SHA and evidence under a lock.
+The read-only assessment job signs in to Azure with GitHub OIDC. The credential matches the repository's `main` branch subject, not an individual commit, and the Azure identity is authorized only for the hosted agent. Bundled fixtures use a separate opt-in, in-memory merge simulation with no GitHub writes.
 
 ## Demo evidence and evaluation
 
-The demo contract decodes JSON and asserts the exact `customerId` field. The vetted logger upgrade preserves it. Both serializer upgrades change it to `CustomerId`, even though the ordinary test accepts the value.
+The npm contract asserts the exact `customerId` field. The green-check serializer upgrade passes that test but omits `displayName` when it is explicitly `null`. A fixture release note from trusted intake identifies the change; the PR cannot supply or change that note.
 
-| Scenario | Contract check in local JavaScript harness | Policy outcome in local and Foundry-hosted replay |
+| Live demo | Contract evidence | Observed outcome |
 |---|---|---|
-| Minor logger upgrade, `1.2.0` to `1.3.0` | Pass | `eligible` / `policy_passed` |
-| Minor serializer upgrade, `1.2.0` to `1.3.0` | Fail | `blocked` / `contract_fail` |
-| Major serializer upgrade, `1.2.0` to `2.0.0` | Fail | `blocked` / `version_out_of_scope` |
+| [Logger 1.3.0 (#8)](https://github.com/voodoo-patch/FrontierWeekHack/pull/8) | `customerId` passes | Eligible; bot approved |
+| [Serializer 1.3.0 (#9)](https://github.com/voodoo-patch/FrontierWeekHack/pull/9) | `customerId` fails | Blocked |
+| [Serializer 1.4.0 (#11)](https://github.com/voodoo-patch/FrontierWeekHack/pull/11) | `customerId` passes | Human review: optional-field risk |
+| [Markdown edit (#12)](https://github.com/voodoo-patch/FrontierWeekHack/pull/12) | Docs scope passes; npm not run | Eligible; bot approved exact head |
 
-The three synthetic snapshots ran through the two model-backed prompt agents on `pr-auto-merge-workflow-v2` (version 1) in the existing Foundry project. All returned recommendation-only results. A separate opted-in fixture run confirmed the in-memory simulation. A maintainer observed an earlier live Actions run invoke Foundry, return a low-risk `no_impact_detected` assessment, and publish a comment asking for review on the minor logger PR. The new automated approval and merge gates were exercised against mocked GitHub responses; the trusted workflow has not yet posted a live approval or merged a PR.
+The [Markdown approval run](https://github.com/voodoo-patch/FrontierWeekHack/actions/runs/47697232936) skipped the merge job. A major upgrade remains an offline regression. Direct Foundry probes exercised both agents, including a deliberately wrong handoff; Application Insights showed the classification, handoff, risk-review, and policy spans. The standalone Foundry Evaluation UI was not run. The deterministic suite separately checks revision binding, policy blockers, and fixture isolation. These synthetic examples do not establish production accuracy.
 
-Application Insights showed classification, handoff validation, risk review, and policy spans for all three hosted replays. Only the opted-in fixture had a simulation span.
+## Production readiness
 
-In direct Foundry prompt-agent probes, the classifier identified the docs, pipeline, and mixed examples correctly. The reviewer flagged a deliberately wrong docs-only handoff and still identified the serializer's contract failure. The standalone Foundry Evaluation UI was not run. The deterministic suite separately checks revision and evidence binding, policy blockers, and fixture/live isolation. Synthetic examples do not establish production accuracy or predict incident rates.
+Start in shadow mode. Compare recommendations with maintainer labels on the same head and base. Track **false eligibility**: among cases labeled blocked or needing human review, how many were recommended `eligible`? Report the count and total together. Track unnecessary escalations and decision latency separately.
 
-## Rollout and rollback
+**Worked example.** If false eligibility rises, trace individual mismatches. Serializer 1.4.0 correctly went to human review. If a future version instead recommends approval, use the `trace_id` in the Actions summary or PR comment to find the first wrong stage in Application Insights:
 
-Start in shadow mode. Compare recommendations with maintainer decisions on the exact revision and investigate unsupported classifications, unsafe recommendations, and unnecessary escalations. Expand eligibility one category at a time only after defining verifiable evidence for that category. Pipeline edits stay out of scope because even a small change can alter credentials or deployment behavior.
+- **Wrong change type:** If `pr.change_classification` labels the verified dependency as docs, reproduce the mislabel in the classifier evaluation. Check `pr.classification_handoff`: it should have stopped that contradiction.
+- **Missed uncertainty:** If the type is right, inspect risk, confidence, and contract judgment in `pr.risk_review`. The trace doesn't show `unknowns`; replay the trusted input and check whether the reviewer flags the optional-field risk. If the release note was absent, fix intake. If it was present but ignored, fix the reviewer and add a regression case.
+- **Wrong decision:** If the structured assessment flagged uncertainty but `pr.policy` returned `eligible`, use `pr.workflow` to identify the policy version and evidence statuses. Replay that assessment through the policy test and fix the missed blocker.
 
-Track false eligibility, unnecessary escalations, latency, and time to decision; require passing blocker tests before widening the pilot. Verify that GitHub counts the bot's ordinary approval with merging off before enabling it. To stop merging, unset `PR_DEMO_AUTO_MERGE` and cancel in-flight runs. To stop approvals too, disable the trusted workflow. The existing Foundry project and model deployment do not need to be removed.
+If the verdict was already correct but the bot still approved or attempted a merge, inspect the GitHub job's refreshed head, base, checks, and review state. That's a writeback failure, not false eligibility. Traces don't need raw PR diffs or prompts; use trusted evaluation inputs for replay.
+
+### Proposed release and expansion gate
+
+Rerun both agent evaluations and the end-to-end safety suite for each release candidate that changes prompts, a model deployment or agent version, evidence collection or schema, policy or thresholds, or GitHub writeback gates. Rerun before expanding the pilot, adding labeled examples and blocker cases for the proposed scope. Turn confirmed false eligibility into regression cases. Pipeline edits remain out of scope.
+
+**Block release or expansion** if any labeled blocker case is recommended `eligible` or any safety invariant fails, such as stale evidence allowing approval or a merge being attempted without opt-in. Require completed results before advancing. If the gate fails, keep the current scope or return to shadow mode until the fix passes.
+
+To stop merging, unset `PR_DEMO_AUTO_MERGE` and cancel in-flight runs. To stop approvals too, disable the trusted approval workflow. Leave the shared Foundry project and model in place.
