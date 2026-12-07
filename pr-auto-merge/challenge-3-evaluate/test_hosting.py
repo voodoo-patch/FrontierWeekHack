@@ -1,14 +1,17 @@
 import io
 import unittest
 from contextlib import nullcontext
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
 from starlette.testclient import TestClient
 
 from prototype.agents import FoundryAgents, LocalAgents
-from prototype.deploy_hosted import source_package
+from prototype.deploy_hosted import deploy, source_package
+from prototype.fixtures import live_smoke_snapshot
 from prototype.hosting import create_host
+from prototype.policy import LIVE_POLICY_VERSION
 
 
 class HostedWorkflowTests(unittest.TestCase):
@@ -45,6 +48,21 @@ class HostedWorkflowTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 400, response.text)
         self.assertEqual(self.client.post("/invocations", content="{").status_code, 400)
 
+    def test_live_smoke_examples_cannot_simulate_merging(self):
+        for markdown, classification, contract in [
+            (False, "dependency_update", "pass"), (True, "docs_only", "not_applicable"),
+        ]:
+            with self.subTest(markdown=markdown):
+                payload = live_smoke_snapshot(markdown=markdown).model_dump()
+                result = self.invoke(demo_snapshot=payload)
+                self.assertEqual(
+                    (result["policy_version"], result["assessed_sha"], result["classification"],
+                     result["outcome"], result["contract_check"]),
+                    (LIVE_POLICY_VERSION, payload["head"], classification, "eligible", contract),
+                )
+                self.assertIs(result["recommendation_only"], True)
+                self.assertNotIn("simulation_only", result)
+
     def test_runtime_uses_agent_endpoint_without_registering_or_creating_conversation(self):
         project = MagicMock()
         client = project.get_openai_client.return_value.__enter__.return_value
@@ -56,6 +74,42 @@ class HostedWorkflowTests(unittest.TestCase):
         self.assertIs(client.responses.create.call_args.kwargs["store"], False)
         project.agents.create_version.assert_not_called()
         client.conversations.create.assert_not_called()
+
+    def test_deploy_updates_versions_under_the_existing_agent_names(self):
+        endpoint = "https://demo.services.ai.azure.com/api/projects/demo"
+        with (
+            patch("azure.identity.DefaultAzureCredential"),
+            patch("azure.ai.projects.AIProjectClient") as client_type,
+            patch("prototype.deploy_hosted.foundry_agents") as registration,
+        ):
+            agents = registration.return_value.__enter__.return_value
+            prompt_api = agents.client.agents
+            names = ["pr-auto-merge-v2-change-classifier", "pr-auto-merge-v2-risk-reviewer"]
+            agents.register.side_effect = [{"name": name, "version": "2"} for name in names]
+            hosted_name = "pr-auto-merge-workflow-v2"
+            prompt_api.list_versions.return_value = [SimpleNamespace(version="2")]
+            prompt_api.get.side_effect = lambda name: SimpleNamespace(
+                agent_endpoint=SimpleNamespace(version_selector=None),
+            )
+            prompt_api.update_details.side_effect = lambda name, agent_endpoint: SimpleNamespace(
+                agent_endpoint=agent_endpoint,
+            )
+            hosted_api = client_type.return_value.__enter__.return_value.agents
+            hosted_api.create_version_from_code.return_value = SimpleNamespace(version="3")
+            hosted_api.get_version.return_value = {"status": "active"}
+            hosted_api.get.return_value.agent_endpoint.version_selector.version_selection_rules = [
+                SimpleNamespace(agent_version="@latest", traffic_percentage=100),
+            ]
+            hosted_api.list_versions.return_value = [SimpleNamespace(version="3")]
+            deploy(endpoint, "gpt-5-mini")
+            updates = prompt_api.update_details.call_args_list
+            self.assertEqual([call.args[0] for call in updates], names)
+            self.assertEqual([
+                call.kwargs["agent_endpoint"].version_selector.version_selection_rules[0].agent_version
+                for call in updates
+            ], ["2", "2"])
+            self.assertEqual(hosted_api.create_version_from_code.call_args.kwargs["agent_name"], hosted_name)
+            hosted_api.update_details.assert_not_called()
 
     def test_source_bundle_contains_only_host_runtime_files(self):
         with ZipFile(io.BytesIO(source_package())) as bundle:
