@@ -1,5 +1,7 @@
 # Which Green PRs Still Need a Human?
 
+*Automating routine PR approvals and opt-in merges while sending unresolved risks to human review.*
+
 **Agent Architect submission | Microsoft Agent Framework on Foundry**
 
 ## Business problem and users
