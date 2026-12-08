@@ -1,4 +1,4 @@
-# Low-risk pull request recommendations
+# Which Green PRs Still Need a Human?
 
 **Agent Architect submission | Microsoft Agent Framework on Foundry**
 
@@ -8,7 +8,7 @@ Routine dependency upgrades and docs edits can wait for manual review even when 
 
 ## Design and handoff
 
-![GitHub sends an evidence snapshot to Foundry, where two agents assess it and Python checks eligibility. GitHub uses the verdict for automated approval and opt-in auto-merge on eligible PRs, and reports the verdict in a PR comment.](submission-workflow.svg)
+![GitHub sends an evidence snapshot to Foundry, where two agents assess it and Python checks eligibility. Eligible PRs can be approved and optionally merged. PRs that are blocked or need human review go straight to a comment. Both paths report the verdict.](submission-workflow.svg)
 
 <details>
 <summary>Diagram source</summary>
@@ -51,7 +51,7 @@ config:
 %% The PDF-ready SVG uses the same flow with a fixed layout and inline icons.
 flowchart LR
     accTitle: Pull request recommendation flow
-    accDescr: GitHub Actions builds an evidence snapshot with the diff, version changes, CI and contract checks, and PR and review state. In Microsoft Foundry, the Change Classifier identifies what changed and the Risk Reviewer assesses what could break. The Python workflow calls check_policy() to decide eligibility. GitHub can approve eligible pull requests and auto-merge them when enabled. A separate PR comment reports the verdict.
+    accDescr: GitHub Actions builds an evidence snapshot with the diff, version changes, CI and contract checks, and PR and review state. In Microsoft Foundry, the Change Classifier identifies what changed and the Risk Reviewer assesses what could break. The Python workflow calls check_policy() to decide eligibility. GitHub routes eligible pull requests to approval and opt-in merge. Pull requests that are blocked or need human review go straight to a PR comment. Reporting is available on either path.
 
     subgraph intake["GitHub"]
         direction LR
@@ -70,10 +70,15 @@ flowchart LR
 
     subgraph writeback["GitHub"]
         direction TB
+        verdict["Policy verdict"]
+        verdict --> eligible["Eligible"]
+        verdict --> reviewOnly["Human review<br/>or blocked"]
         approve@{ icon: "lucide:circle-check-big", h: 24, pos: "b", label: "Approval" }
         merge@{ icon: "lucide:git-merge", h: 24, pos: "b", label: "Opt-in merge" }
         report@{ icon: "lucide:message-square", h: 24, pos: "b", label: "PR comment" }
-        approve ~~~ merge ~~~ report
+        eligible --> approve --> merge
+        reviewOnly --> report
+        approve --> report
     end
 
     evidence --> classify
@@ -96,9 +101,9 @@ The **Change Classifier** identifies what changed and cites the exact revision a
 
 The pilot accepts a verified, allowlisted minor or patch npm upgrade or ordinary Markdown on the dedicated demo head. Its synthetic checks do not replace ordinary repository CI. PR content is treated as data and never executed. Check evidence must match the revision and change type; missing, stale, or ambiguous evidence cannot qualify. Drafts, conflicts, protected paths, and blocking reviews remain disqualifiers. A passing npm contract covers only the tested behavior. For Markdown, the same check name reports verified docs scope: npm is not applicable and is not run.
 
-Policy eligibility is not GitHub merge readiness. Separate GitHub Actions jobs approve the assessed head, optionally merge it, and post a recommendation comment. The comment can report a verdict even when approval or merge is skipped. The merge job requires `PR_DEMO_AUTO_MERGE=true` and confirmed bot approval of that head. GitHub still enforces required checks and reviews: the bot cannot approve its own PR, and its approval does not count as CODEOWNERS approval.
+Policy eligibility is not GitHub merge readiness. Only eligible PRs proceed to approval and opt-in merge; blocked or human-review verdicts go straight to reporting. The report job can post a comment even when approval or merge is skipped. The merge job requires `PR_DEMO_AUTO_MERGE=true` and confirmed bot approval of the assessed head. GitHub still enforces required checks and reviews: the bot cannot approve its own PR, and its approval does not count as CODEOWNERS approval.
 
-The read-only assessment job signs in to Azure with GitHub OIDC. The credential matches the repository's `main` branch subject, not an individual commit, and the Azure identity is authorized only for the hosted agent. Bundled fixtures use a separate opt-in, in-memory merge simulation with no GitHub writes.
+The read-only assessment job signs in to Azure with GitHub OIDC. The credential trusts workflow runs from this repository's `refs/heads/main`, and the Azure identity is authorized only for the hosted agent. Separately, PR evidence and writeback are bound to exact commit SHAs. Bundled fixtures use a separate opt-in, in-memory merge simulation with no GitHub writes.
 
 ## Demo evidence and evaluation
 

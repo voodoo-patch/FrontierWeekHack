@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1072" height="305" viewBox="0 0 1072 305" role="img" aria-labelledby="workflow-title" aria-describedby="workflow-desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1166" height="363" viewBox="0 0 1166 363" role="img" aria-labelledby="workflow-title" aria-describedby="workflow-desc">
   <title id="workflow-title">Pull request recommendation flow</title>
-  <desc id="workflow-desc">GitHub Actions builds an evidence snapshot with the diff, version changes, CI and contract checks, and PR and review state. In Microsoft Foundry, the Change Classifier identifies what changed and the Risk Reviewer assesses what could break. The Python workflow calls check_policy() to decide eligibility. GitHub can approve eligible pull requests and auto-merge them when enabled. A separate PR comment reports the verdict.</desc>
+  <desc id="workflow-desc">GitHub Actions builds an evidence snapshot with the diff, version changes, CI and contract checks, and PR and review state. In Microsoft Foundry, the Change Classifier identifies what changed and the Risk Reviewer assesses what could break. The Python workflow calls check_policy() to decide eligibility. GitHub routes eligible pull requests to approval and opt-in merge. Pull requests that are blocked or need human review go straight to a PR comment. Reporting is available on either path.</desc>
   <metadata>
 Icons: Lucide (https://lucide.dev/). Stroke width adapted for this diagram.
 
@@ -56,18 +56,19 @@ THE SOFTWARE.
     .question { fill: #AEB8C3; font-size: 17px; text-anchor: middle; }
     .detail { fill: #AEB8C3; font-size: 15px; text-anchor: middle; }
     .action { text-anchor: start; }
+    .eligible { fill: #A3DAAF; }
   </style>
 
-  <rect width="1072" height="305" fill="#0D1117"/>
+  <rect width="1166" height="363" fill="#0D1117"/>
   <g fill="#161B22" stroke="#3D444C">
     <rect x="24" y="24" width="344" height="216" rx="16"/>
     <rect x="396" y="24" width="414" height="257" rx="16" stroke="#2A81F2" stroke-width="2"/>
-    <rect x="838" y="81" width="210" height="162" rx="16"/>
+    <rect x="838" y="24" width="304" height="315" rx="16"/>
   </g>
   <g class="stage">
     <text x="42" y="58">GitHub</text>
     <text x="414" y="58">Microsoft Foundry</text>
-    <text x="856" y="108">GitHub</text>
+    <text x="856" y="58">GitHub</text>
   </g>
 
   <g fill="none" stroke="#8B949D" stroke-width="1.5" marker-end="url(#arrow)">
@@ -75,7 +76,13 @@ THE SOFTWARE.
     <path d="M356 151h51"/>
     <path d="M590 151h23"/>
     <path d="M706 209v17"/>
-    <path d="M796 248h27V151h12"/>
+    <path d="M796 248h27V88h90"/>
+    <path d="M990 106v16h-66v12"/>
+    <path d="M990 122h71v12"/>
+    <path d="M924 158v16"/>
+    <path d="M924 210v13"/>
+    <path d="M994 193h12v94"/>
+    <path d="M1061 170v117"/>
   </g>
   <g fill="#1B2028" stroke="#3D444C">
     <rect x="36" y="105" width="121" height="92" rx="10"/>
@@ -83,8 +90,10 @@ THE SOFTWARE.
     <rect x="410" y="93" width="180" height="116" rx="10"/>
     <rect x="616" y="93" width="180" height="116" rx="10"/>
     <rect x="616" y="229" width="180" height="38" rx="10"/>
-    <rect x="850" y="120" width="186" height="77" rx="10" fill="#15251F" stroke="#3A644C"/>
-    <rect x="850" y="203" width="186" height="28" rx="10"/>
+    <rect x="916" y="70" width="148" height="36" rx="10"/>
+    <rect x="854" y="177" width="140" height="33" rx="10" fill="#15251F" stroke="#3A644C"/>
+    <rect x="854" y="226" width="140" height="33" rx="10"/>
+    <rect x="931" y="290" width="165" height="34" rx="10"/>
   </g>
   <g fill="none" stroke="#959CBB" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
     <g transform="translate(84.5 118)">
@@ -102,16 +111,16 @@ THE SOFTWARE.
       <circle cx="12" cy="12" r="3"/>
       <path d="m16 16-1.9-1.9"/>
     </g>
-    <g transform="translate(881 130) scale(.9)" stroke="#3FB950">
+    <g transform="translate(864 183) scale(.9)" stroke="#3FB950">
       <path d="M21.801 10A10 10 0 1 1 17 3.335"/>
       <path d="m9 11 3 3L22 4"/>
     </g>
-    <g transform="translate(881 162) scale(.9)" stroke="#A371F7">
+    <g transform="translate(864 232) scale(.9)" stroke="#A371F7">
       <circle cx="18" cy="18" r="3"/>
       <circle cx="6" cy="6" r="3"/>
       <path d="M6 21V9a9 9 0 0 0 9 9"/>
     </g>
-    <path transform="translate(887 209) scale(.7)" d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+    <path transform="translate(951 298) scale(.75)" d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
   </g>
   <g class="label">
     <text x="96.5" y="172">Pull request</text>
@@ -119,14 +128,18 @@ THE SOFTWARE.
     <text x="500" y="162">Change Classifier</text>
     <text x="706" y="162">Risk Reviewer</text>
     <text x="706" y="254">Check Policy</text>
-    <text class="action" x="916" y="147">Approval</text>
-    <text class="action" x="916" y="179">Opt-in merge</text>
+    <text x="990" y="94">Policy verdict</text>
+    <text class="eligible" x="924" y="154">Eligible</text>
+    <text class="action" x="891" y="199">Approval</text>
   </g>
   <g class="detail">
     <text x="268.5" y="164">Diff &amp; version changes</text>
     <text x="268.5" y="184">CI &amp; contract checks</text>
     <text x="268.5" y="204">PR &amp; review state</text>
-    <text x="953" y="222">PR comment</text>
+    <text x="1061" y="149">Human review</text>
+    <text x="1061" y="166">or blocked</text>
+    <text class="action" x="891" y="248">Opt-in merge</text>
+    <text class="action" x="976" y="312">PR comment</text>
   </g>
   <g class="question">
     <text x="500" y="186">What changed?</text>
